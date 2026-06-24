@@ -2,10 +2,11 @@
 ## Title: CafeRaidLoot
 ## Notes: Lightweight master-looter loot distribution with auto sessions and BIS>Upgrade>OS>Pass bidding.
 ## Author: Gustaf
-## Version: 0.1.0-dev
+## Version: @project-version@
 ## SavedVariables: CafeRaidLootDB
 ## OptionalDeps: Ace3
 ## X-Category: Raid
+## X-Curse-Project-ID: 1586561
 
 libs\load_libs.xml
 init.lua

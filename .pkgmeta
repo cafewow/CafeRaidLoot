@@ -1,0 +1,8 @@
+package-as: CafeRaidLoot
+
+ignore:
+  - .github
+  - .pkgmeta
+  - deploy.sh
+  - README.md
+  - LICENSE
