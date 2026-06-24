@@ -28,14 +28,34 @@ local function fmtTime(sec)
     return string.format("%d:%02d", m, s)
 end
 
--- Which view to render. A clientSession only exists when another player has
--- opened loot for us, so it takes precedence — otherwise a stale capture session
--- in our own saved data would wrongly show the host view instead of their loot.
-function Window:CurrentView()
-    if CRL.Comms.clientSession then return "client", CRL.Comms.clientSession end
-    local view = CRL.Session:ViewSession()
-    if view then return "host", view end
-    return "host", nil
+-- One trade timer for the whole session: the earliest-looted item still around
+-- expires first, so its remaining window is the min across non-traded items.
+local function sessionTradeRemaining(session)
+    if not session then return nil end
+    local lowest
+    for _, item in ipairs(session.items) do
+        if not item.traded and item.lootedAt then
+            local r = CRL.TRADE_WINDOW - (time() - item.lootedAt)
+            if not lowest or r < lowest then lowest = r end
+        end
+    end
+    return lowest
+end
+
+-- The master window shows the master's session. The master sees their own live
+-- session; officers see the synced mirror (read-only) for Discord input.
+function Window:Session()
+    if CRL.Session:IsMaster() then return CRL.Session:ViewSession() end
+    if CRL.Session:AmIOfficer() then return CRL.Comms.clientSession end
+    return nil
+end
+
+function Window:CanEdit()
+    return CRL.Session:IsMaster()
+end
+
+function Window:CanView()
+    return CRL.Session:IsMaster() or CRL.Session:AmIOfficer()
 end
 
 local function itemTooltip(self)
@@ -139,6 +159,24 @@ local function acquireRow(index)
     row.cnoteLabel = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     row.cnoteLabel:SetText("note:")
 
+    -- Client: response dropdown (replaces the row of BIS/Upgrade/OS/Pass buttons).
+    row.dropBtn = CreateFrame("Button", nil, row)
+    row.dropBtn:SetHeight(20)
+    row.dropBtn.bg = row.dropBtn:CreateTexture(nil, "BACKGROUND")
+    row.dropBtn.bg:SetAllPoints()
+    row.dropBtn.bg:SetColorTexture(0, 0, 0, 0.4)
+    row.dropBtn.border = CreateFrame("Frame", nil, row.dropBtn, "BackdropTemplate")
+    row.dropBtn.border:SetAllPoints()
+    row.dropBtn.border:SetBackdrop({ edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+    row.dropBtn.border:SetBackdropBorderColor(0.4, 0.4, 0.4, 0.8)
+    row.dropBtn.text = row.dropBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.dropBtn.text:SetPoint("LEFT", 5, 0)
+    row.dropBtn.text:SetPoint("RIGHT", -4, 0)
+    row.dropBtn.text:SetJustifyH("LEFT")
+    row.dropBtn:SetScript("OnClick", function(self) Window:ToggleRespMenu(self) end)
+    row.dropBtn:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.25, 0.25, 0.25, 0.6) end)
+    row.dropBtn:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0, 0, 0, 0.4) end)
+
     -- Host: column headers for the per-item bidder table.
     row.bidHeader = {}
     for i = 1, 4 do
@@ -230,6 +268,7 @@ local function hideExtras(row)
     for _, fs in ipairs(row.bidHeader) do fs:Hide() end
     row.cnote:Hide()
     row.cnoteLabel:Hide()
+    row.dropBtn:Hide()
 end
 
 -- ---------------------------------------------------------------------------
@@ -246,10 +285,12 @@ local function fillCommon(row, item, contentWidth)
     row.titleBtn:SetAllPoints(row.title)
 end
 
--- Host row: timer + status + clickable bidder list (click = assign).
-local function fillHostRow(row, item, contentWidth)
+-- Host row: timer + status + clickable bidder list (click = assign). canEdit is
+-- false for officers (view-only): no remove button, bidder rows don't assign.
+local function fillHostRow(row, item, contentWidth, canEdit)
     fillCommon(row, item, contentWidth)
-    row.remove:Show()
+    row.timer:SetText("")  -- per-item timers removed; session timer lives in the header
+    row.remove:SetShown(canEdit)
     row.remove:SetScript("OnClick", function() CRL.Session:RemoveItem(item.uid) end)
 
     -- Timer text is painted by UpdateTimers (run at the end of DoRefresh and
@@ -345,7 +386,7 @@ local function fillHostRow(row, item, contentWidth)
         b.cWear:SetWidth(c.wearW)
         b.cWear:SetText((bid.equipped and #bid.equipped > 0) and table.concat(bid.equipped, " ") or dash)
 
-        b.assign = function() CRL.Session:AssignItem(item.uid, bid.name) end
+        b.assign = canEdit and function() CRL.Session:AssignItem(item.uid, bid.name) end or nil
         b.noteBtn.assign = b.assign
         b.noteBtn:Show()
         b:SetScript("OnClick", b.assign)
@@ -358,60 +399,62 @@ local function fillHostRow(row, item, contentWidth)
     row:SetHeight(y + 6)
 end
 
--- Client row: response buttons + winner text.
+-- Client row: a single line — icon | item | dropdown | note.
 local function fillClientRow(row, item, contentWidth, cs)
-    fillCommon(row, item, contentWidth)
+    row.link = item.link
+    row.iconBtn.link = item.link
+    row.titleBtn.link = item.link
+    row.iconBtn:SetScript("OnClick", nil)
+    row.titleBtn:SetScript("OnClick", nil)
+    row.icon:SetTexture(item.texture or 134400)
     row.remove:Hide()
-    -- Timer painted by UpdateTimers (see fillHostRow note).
+    row.timer:SetText("")  -- clients don't show the trade timer
+
+    -- Item title, vertically centred next to the icon.
+    local ilvl = item.ilvl and (" |cff808080(" .. item.ilvl .. ")|r") or ""
+    row.title:ClearAllPoints()
+    row.title:SetPoint("LEFT", row, "LEFT", ICON + 6, 0)
+    row.titleBtn:SetAllPoints(row.title)
 
     if item.status == "ASSIGNED" then
+        row.title:SetWidth(contentWidth - ICON - 130)
+        row.title:SetText((item.link or item.name or "Item") .. ilvl)
+        row.status:ClearAllPoints()
+        row.status:SetPoint("RIGHT", row, "RIGHT", -8, 0)
         row.status:SetText("|cff40ff40Won by " .. CRL.ShortName(item.winner or "?") .. "|r")
-        for _, b in ipairs(row.respButtons) do b:Hide() end
-        row:SetHeight(ICON + 6)
+        row:SetHeight(ICON)
         return
     end
     row.status:SetText("")
 
-    -- Response buttons.
-    local rowTop = ICON + 2
-    local myResp = cs and cs.myResp and cs.myResp[item.uid]
-    local x = 0
-    for i, resp in ipairs(CRL.RESP) do
-        local b = getRespButton(row, i)
-        b:ClearAllPoints()
-        b:SetPoint("TOPLEFT", row, "TOPLEFT", ICON + 6 + x, -rowTop)
-        b:SetText(CRL.RESP_LABEL[resp])
-        if myResp == resp then
-            b:SetNormalFontObject("GameFontHighlight")
-            b:LockHighlight()
-        else
-            b:SetNormalFontObject("GameFontDisable")
-            b:UnlockHighlight()
-        end
-        -- Click to select; click the active one again to deselect.
-        b:SetScript("OnClick", function()
-            local cur = cs and cs.myResp and cs.myResp[item.uid]
-            CRL.Comms:SubmitBid(item.uid, (cur == resp) and nil or resp)
-        end)
-        b:Show()
-        x = x + 60
-    end
-    for i = #CRL.RESP + 1, #row.respButtons do row.respButtons[i]:Hide() end
+    -- Lay out dropdown + note from the right edge.
+    local noteW, dropW, gap = 130, 78, 6
+    local noteLeft = contentWidth - noteW - 4
+    local dropLeft = noteLeft - gap - dropW
+    row.title:SetWidth(math.max(40, dropLeft - gap - (ICON + 6)))
+    row.title:SetText((item.link or item.name or "Item") .. ilvl)
 
-    -- Note for the master looter (sent with the bid).
-    local noteY = rowTop + 24
+    -- Dropdown showing the current response.
+    local myResp = cs and cs.myResp and cs.myResp[item.uid]
+    row.dropBtn:ClearAllPoints()
+    row.dropBtn:SetPoint("LEFT", row, "LEFT", dropLeft, 0)
+    row.dropBtn:SetWidth(dropW)
+    local label = myResp and (CRL.RESP_LABEL[myResp] or myResp) or "Select"
+    local color = myResp and CRL.RESP_COLOR[myResp] or "ffaaaaaa"
+    row.dropBtn.text:SetText(CRL.Colorize(color, label) .. "  |cff808080v|r")
+    row.dropBtn.uid = item.uid
+    row.dropBtn:Show()
+
+    -- Note field.
     row.cnote.uid = item.uid
     local myNote = (cs and cs.myNote and cs.myNote[item.uid]) or ""
     if not row.cnote:HasFocus() then row.cnote:SetText(myNote) end
-    row.cnoteLabel:ClearAllPoints()
-    row.cnoteLabel:SetPoint("TOPLEFT", row, "TOPLEFT", ICON + 6, -noteY)
     row.cnote:ClearAllPoints()
-    row.cnote:SetPoint("TOPLEFT", row.cnoteLabel, "TOPLEFT", 34, 4)
-    row.cnote:SetPoint("RIGHT", row, "RIGHT", -10, 0)
-    row.cnoteLabel:Show()
+    row.cnote:SetPoint("LEFT", row, "LEFT", noteLeft, 0)
+    row.cnote:SetPoint("RIGHT", row, "RIGHT", -8, 0)
     row.cnote:Show()
 
-    row:SetHeight(noteY + 24)
+    row:SetHeight(ICON)
 end
 
 -- ---------------------------------------------------------------------------
@@ -457,7 +500,7 @@ function Window:Build()
 
     frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     frame.title:SetPoint("TOPLEFT", PAD, -PAD)
-    frame.title:SetText("CafeRaidLoot")
+    frame.title:SetText("CafeRaidLoot — Master")
 
     frame.close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
     frame.close:SetPoint("TOPRIGHT", -4, -4)
@@ -504,33 +547,51 @@ function Window:Build()
     frame.sessionMenu:Hide()
     frame.sessionMenu.buttons = {}
 
-    -- Test-mode toggle (host only). Mirrors `/crl test on|off`.
-    frame.testCheck = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
-    frame.testCheck:SetSize(22, 22)
-    frame.testCheck:SetPoint("TOPLEFT", frame.openBtn, "BOTTOMLEFT", 0, -6)
-    frame.testCheck.label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    frame.testCheck.label:SetPoint("LEFT", frame.testCheck, "RIGHT", 2, 0)
-    frame.testCheck.label:SetText("Test mode (capture Uncommon+ in dungeons)")
-    frame.testCheck:SetScript("OnClick", function(self)
-        CRL.db.global.prefs.testMode = self:GetChecked() and true or false
-        Window:Refresh()
-    end)
+    -- Options button (host). Toggles are housed in the options panel.
+    frame.optionsBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    frame.optionsBtn:SetSize(80, 22)
+    frame.optionsBtn:SetPoint("LEFT", frame.sessionBtn, "RIGHT", 8, 0)
+    frame.optionsBtn:SetText("Options")
+    frame.optionsBtn:SetScript("OnClick", function() CRL.ui.Options:Toggle() end)
 
-    -- Show-traded toggle (host only). Off → only untraded items are listed.
-    frame.tradedCheck = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
-    frame.tradedCheck:SetSize(22, 22)
-    frame.tradedCheck:SetPoint("TOPLEFT", frame.testCheck, "BOTTOMLEFT", 0, -2)
-    frame.tradedCheck.label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    frame.tradedCheck.label:SetPoint("LEFT", frame.tradedCheck, "RIGHT", 2, 0)
-    frame.tradedCheck.label:SetText("Show traded items")
-    frame.tradedCheck:SetScript("OnClick", function(self)
-        CRL.db.char.showTraded = self:GetChecked() and true or false
-        Window:Refresh()
-    end)
+    -- Shared dropdown for the client response picker.
+    frame.respMenu = CreateFrame("Frame", nil, frame, "BackdropTemplate")
+    frame.respMenu:SetFrameStrata("FULLSCREEN_DIALOG")
+    frame.respMenu:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    frame.respMenu:Hide()
+    frame.respMenu.buttons = {}
+    do
+        local opts = {
+            { resp = "BIS" }, { resp = "UPGRADE" }, { resp = "OS" },
+            { resp = "PASS" }, { resp = nil, label = "Clear" },
+        }
+        local W, ROWH, PAD2 = 90, 18, 6
+        for i, opt in ipairs(opts) do
+            local b = CreateFrame("Button", nil, frame.respMenu)
+            b:SetSize(W - PAD2 * 2, ROWH)
+            b:SetPoint("TOPLEFT", frame.respMenu, "TOPLEFT", PAD2, -(PAD2 + (i - 1) * ROWH))
+            b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.text:SetPoint("LEFT", 2, 0)
+            local color = opt.resp and CRL.RESP_COLOR[opt.resp] or "ffcccccc"
+            b.text:SetText(CRL.Colorize(color, opt.label or CRL.RESP_LABEL[opt.resp] or opt.resp))
+            local hl = b:CreateTexture(nil, "HIGHLIGHT"); hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.12)
+            b:SetScript("OnClick", function()
+                CRL.Comms:SubmitBid(frame.respMenu.uid, opt.resp)
+                frame.respMenu:Hide()
+            end)
+            frame.respMenu.buttons[i] = b
+        end
+        frame.respMenu:SetSize(W, PAD2 * 2 + #opts * ROWH)
+    end
 
     -- Scroll area.
     frame.scroll = CreateFrame("ScrollFrame", "CafeRaidLootScroll", frame, "UIPanelScrollFrameTemplate")
-    frame.scroll:SetPoint("TOPLEFT", frame.tradedCheck, "BOTTOMLEFT", 0, -8)
+    frame.scroll:SetPoint("TOPLEFT", frame.openBtn, "BOTTOMLEFT", 0, -8)
     frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, PAD + 8)
     frame.content = CreateFrame("Frame", nil, frame.scroll)
     frame.content:SetSize(1, 1)
@@ -575,27 +636,27 @@ function Window:Build()
         self.elapsed = 0
         Window:UpdateTimers()
     end)
+
+    frame:Hide()  -- frames start shown; hide so Toggle works on the first press
 end
 
--- Paint each visible row's trade-window countdown. The single source of truth
--- for timer text — called at the end of DoRefresh and once per second. Traded
--- items (shown via "Show traded") keep their countdown too.
+-- Tick the single session trade timer in the header (no per-row timers).
 function Window:UpdateTimers()
     if not frame or not frame:IsShown() then return end
-    for _, e in ipairs(liveRows) do
-        e.row.timer:SetText(fmtTime(CRL.Session:RemainingFor(e.item)))
-    end
+    self:RefreshSubtitle()
 end
 
 function Window:RefreshSubtitle()
-    local view, session = self:CurrentView()
-    local zone = session and (session.zoneName) or GetRealZoneText() or ""
-    local who = (view == "client" and session) and ("  |cff808080host: " .. CRL.ShortName(session.host) .. "|r") or ""
+    local session = self:Session()
+    local zone = session and session.zoneName or GetRealZoneText() or ""
+    local rem = sessionTradeRemaining(session)
+    local timer = rem and ("  |cffffd100trade: " .. fmtTime(rem) .. "|r") or ""
+    local role = self:CanEdit() and "" or "  |cff808080(officer view — read only)|r"
     local pinned = ""
-    if view == "host" and not CRL.Session:IsViewingCapture() then
+    if self:CanEdit() and not CRL.Session:IsViewingCapture() then
         pinned = "  |cffff8000(viewing past session — capture is live)|r"
     end
-    frame.subtitle:SetText((zone ~= "" and zone or "Not in a raid") .. who .. pinned)
+    frame.subtitle:SetText((zone ~= "" and zone or "Not in a raid") .. timer .. role .. pinned)
 end
 
 -- Coalesce bursts of Refresh() calls (sweep + sync + throttled comms arriving
@@ -613,25 +674,26 @@ end
 
 function Window:DoRefresh()
     if not frame then return end
-    local view, session = self:CurrentView()
-    local isHost = (view == "host")
+    local session = self:Session()
+    local canEdit = self:CanEdit()
 
-    -- Host-only controls.
-    frame.openBtn:SetShown(isHost)
-    frame.clearBtn:SetShown(isHost)
-    frame.sessionBtn:SetShown(isHost)
-    if not isHost then frame.sessionMenu:Hide() end
-    frame.testCheck:SetShown(isHost)
-    frame.testCheck.label:SetShown(isHost)
-    frame.testCheck:SetChecked(CRL.db.global.prefs.testMode and true or false)
-    frame.tradedCheck:SetShown(isHost)
-    frame.tradedCheck.label:SetShown(isHost)
-    frame.tradedCheck:SetChecked(CRL.db.char.showTraded and true or false)
+    -- Capture/distribution controls are master-only; officers view read-only.
+    frame.openBtn:SetShown(canEdit)
+    frame.clearBtn:SetShown(canEdit)
+    frame.sessionBtn:SetShown(canEdit)
+    frame.optionsBtn:SetShown(true)
+    if not canEdit then frame.sessionMenu:Hide() end
+
+    -- Controls sit on one line; the list starts under them (master) or under the
+    -- subtitle (officer, no buttons).
+    frame.scroll:ClearAllPoints()
+    frame.scroll:SetPoint("TOPLEFT", canEdit and frame.openBtn or frame.subtitle,
+        "BOTTOMLEFT", 0, -8)
+    frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, PAD + 8)
 
     wipe(liveRows)
     local items = session and session.items or {}
-    -- Host can opt to show traded items; clients always hide them.
-    local showTraded = isHost and CRL.db.char.showTraded
+    local showTraded = CRL.db.char.showTraded
 
     local contentWidth = frame.scroll:GetWidth()
     frame.content:SetWidth(contentWidth)
@@ -646,13 +708,9 @@ function Window:DoRefresh()
             row:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, y)
             row:SetPoint("TOPRIGHT", frame.content, "TOPRIGHT", 0, y)
             hideExtras(row)
-            if isHost then
-                fillHostRow(row, item, contentWidth)
-            else
-                fillClientRow(row, item, contentWidth, session)
-            end
+            fillHostRow(row, item, contentWidth, canEdit)
             row:Show()
-            liveRows[#liveRows + 1] = { row = row, item = item, isHost = isHost }
+            liveRows[#liveRows + 1] = { row = row, item = item, isHost = true }
             y = y - (row:GetHeight() + ROW_GAP)
         end
     end
@@ -722,17 +780,30 @@ function Window:ShowHistory()
     if not frame.sessionMenu:IsShown() then self:ToggleSessionMenu() end
 end
 
+-- Open the shared response dropdown anchored under a row's dropdown button.
+function Window:ToggleRespMenu(dropBtn)
+    local m = frame.respMenu
+    if m:IsShown() and m.anchorBtn == dropBtn then m:Hide(); return end
+    m.uid = dropBtn.uid
+    m.anchorBtn = dropBtn
+    m:ClearAllPoints()
+    m:SetPoint("TOPLEFT", dropBtn, "BOTTOMLEFT", 0, -2)
+    m:Show()
+end
+
 -- ---------------------------------------------------------------------------
 -- Visibility
 -- ---------------------------------------------------------------------------
 function Window:Show()
+    if not self:CanView() then
+        CRL.Core:Print("The master window is for the loot master and officers.")
+        return
+    end
     self:Build()
     frame:Show()
-    -- Reconcile the viewed session against our bags on open, so anything traded
-    -- away (e.g. missed after a reload) is flagged and hidden. Host only.
-    if select(1, self:CurrentView()) == "host" then
-        CRL.Session:SweepTradedItems()
-    end
+    -- Master reconciles the session against their bags on open (traded-away
+    -- items get flagged/hidden even if missed after a reload).
+    if self:CanEdit() then CRL.Session:SweepTradedItems() end
     self:Refresh()
 end
 
@@ -741,6 +812,512 @@ function Window:Hide()
 end
 
 function Window:Toggle()
+    if not self:CanView() then
+        CRL.Core:Print("The master window is for the loot master and officers.")
+        return
+    end
     self:Build()
     if frame:IsShown() then frame:Hide() else self:Show() end
+end
+
+-- ---------------------------------------------------------------------------
+-- Options panel — houses the toggles and the announce channel.
+-- ---------------------------------------------------------------------------
+local Options = {}
+CRL.ui.Options = Options
+
+local oframe
+local CHANNELS = { "RAID_WARNING", "RAID", "PARTY", "GUILD", "OFFICER", "SAY" }
+
+local function gprefs() return CRL.db.global.prefs end
+
+-- Each row: { label, get() -> bool, set(bool) }.
+local OPTION_ROWS = {
+    { "Auto-add epic+ loot (host)",
+      function() return gprefs().autoAdd end,
+      function(v) gprefs().autoAdd = v end },
+    { "Auto-trade assigned items",
+      function() return gprefs().autoTrade end,
+      function(v) gprefs().autoTrade = v end },
+    { "Test mode (capture Uncommon+ in dungeons)",
+      function() return gprefs().testMode end,
+      function(v) gprefs().testMode = v end },
+    { "Announce assignments to chat",
+      function() return gprefs().announce end,
+      function(v) gprefs().announce = v end },
+    { "I am the loot host (ignore RL/ML check)",
+      function() return CRL.db.char.hostMode end,
+      function(v) CRL.db.char.hostMode = v end },
+    { "Show traded items",
+      function() return CRL.db.char.showTraded end,
+      function(v) CRL.db.char.showTraded = v end },
+}
+
+function Options:Build()
+    if oframe then return end
+    oframe = CreateFrame("Frame", "CafeRaidLootOptions", UIParent, "BackdropTemplate")
+    oframe:SetSize(340, 300)
+    oframe:SetPoint("CENTER")
+    oframe:SetFrameStrata("DIALOG")
+    oframe:SetClampedToScreen(true)
+    oframe:EnableMouse(true)
+    oframe:SetMovable(true)
+    oframe:RegisterForDrag("LeftButton")
+    oframe:SetScript("OnDragStart", oframe.StartMoving)
+    oframe:SetScript("OnDragStop", oframe.StopMovingOrSizing)
+    oframe:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 24,
+        insets = { left = 6, right = 6, top = 6, bottom = 6 },
+    })
+
+    local title = oframe:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 14, -14)
+    title:SetText("CafeRaidLoot Options")
+
+    local close = CreateFrame("Button", nil, oframe, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -4, -4)
+
+    oframe.checks = {}
+    local y = -44
+    for i, row in ipairs(OPTION_ROWS) do
+        local cb = CreateFrame("CheckButton", nil, oframe, "UICheckButtonTemplate")
+        cb:SetSize(24, 24)
+        cb:SetPoint("TOPLEFT", 14, y)
+        local txt = oframe:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        txt:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+        txt:SetText(row[1])
+        cb.set = row[3]
+        cb:SetScript("OnClick", function(self)
+            cb.set(self:GetChecked() and true or false)
+            if CRL.ui.Window then CRL.ui.Window:Refresh() end
+        end)
+        oframe.checks[i] = cb
+        y = y - 26
+    end
+
+    -- Announce channel cycle button.
+    local chanLabel = oframe:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    chanLabel:SetPoint("TOPLEFT", 16, y - 6)
+    chanLabel:SetText("Announce channel:")
+    oframe.chanBtn = CreateFrame("Button", nil, oframe, "UIPanelButtonTemplate")
+    oframe.chanBtn:SetSize(130, 22)
+    oframe.chanBtn:SetPoint("LEFT", chanLabel, "RIGHT", 8, 0)
+    oframe.chanBtn:SetScript("OnClick", function() Options:ToggleChanMenu() end)
+
+    -- Channel dropdown.
+    oframe.chanMenu = CreateFrame("Frame", nil, oframe, "BackdropTemplate")
+    oframe.chanMenu:SetFrameStrata("FULLSCREEN_DIALOG")
+    oframe.chanMenu:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    oframe.chanMenu:SetPoint("TOPLEFT", oframe.chanBtn, "BOTTOMLEFT", 0, -2)
+    oframe.chanMenu:Hide()
+    local ROWH, PAD2 = 18, 6
+    for i, ch in ipairs(CHANNELS) do
+        local b = CreateFrame("Button", nil, oframe.chanMenu)
+        b:SetSize(130 - PAD2 * 2, ROWH)
+        b:SetPoint("TOPLEFT", oframe.chanMenu, "TOPLEFT", PAD2, -(PAD2 + (i - 1) * ROWH))
+        b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        b.text:SetPoint("LEFT", 2, 0)
+        b.text:SetText(ch)
+        local hl = b:CreateTexture(nil, "HIGHLIGHT"); hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.12)
+        b:SetScript("OnClick", function()
+            gprefs().announceChannel = ch
+            oframe.chanMenu:Hide()
+            Options:RefreshState()
+        end)
+    end
+    oframe.chanMenu:SetSize(130, PAD2 * 2 + #CHANNELS * ROWH)
+
+    -- Loot master election (raid leader only).
+    local mLabel = oframe:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    mLabel:SetPoint("TOPLEFT", 16, y - 36)
+    mLabel:SetText("Loot Master:")
+    oframe.masterBtn = CreateFrame("Button", nil, oframe, "UIPanelButtonTemplate")
+    oframe.masterBtn:SetSize(150, 22)
+    oframe.masterBtn:SetPoint("LEFT", mLabel, "RIGHT", 8, 0)
+    oframe.masterBtn:SetScript("OnClick", function() Options:ToggleMasterMenu() end)
+    oframe.masterHint = oframe:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    oframe.masterHint:SetPoint("TOPLEFT", mLabel, "BOTTOMLEFT", 0, -4)
+    oframe.masterHint:SetText("Only the raid leader can change this.")
+
+    oframe.masterMenu = CreateFrame("Frame", nil, oframe, "BackdropTemplate")
+    oframe.masterMenu:SetFrameStrata("FULLSCREEN_DIALOG")
+    oframe.masterMenu:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    oframe.masterMenu:SetPoint("TOPLEFT", oframe.masterBtn, "BOTTOMLEFT", 0, -2)
+    oframe.masterMenu:Hide()
+    oframe.masterMenu.buttons = {}
+
+    oframe:Hide()  -- start hidden so Toggle opens on the first press
+end
+
+function Options:ToggleMasterMenu()
+    if not CRL.Session:CanDesignateMaster() then
+        CRL.Core:Print("Only the raid leader can set the loot master.")
+        return
+    end
+    local m = oframe.masterMenu
+    if m:IsShown() then m:Hide(); return end
+
+    local names = {}
+    if IsInRaid() then
+        for i = 1, GetNumGroupMembers() do
+            local n = GetRaidRosterInfo(i)
+            if n then names[#names + 1] = n end
+        end
+    elseif IsInGroup() then
+        names[#names + 1] = UnitName("player")
+        for i = 1, GetNumGroupMembers() - 1 do
+            local n = UnitName("party" .. i)
+            if n then names[#names + 1] = n end
+        end
+    else
+        names[#names + 1] = UnitName("player")
+    end
+    table.sort(names)
+
+    local W, ROWH, P = 150, 18, 6
+    for i, name in ipairs(names) do
+        local b = m.buttons[i]
+        if not b then
+            b = CreateFrame("Button", nil, m)
+            b:SetHeight(ROWH)
+            b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.text:SetPoint("LEFT", 4, 0)
+            local hl = b:CreateTexture(nil, "HIGHLIGHT"); hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.12)
+            m.buttons[i] = b
+        end
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", m, "TOPLEFT", P, -(P + (i - 1) * ROWH))
+        b:SetPoint("RIGHT", m, "RIGHT", -P, 0)
+        b.text:SetText(name)
+        b.pname = name
+        b:SetScript("OnClick", function(self)
+            CRL.Session:SetMaster(self.pname); m:Hide(); Options:RefreshState()
+        end)
+        b:Show()
+    end
+    for i = #names + 1, #m.buttons do m.buttons[i]:Hide() end
+    m:SetSize(W, P * 2 + #names * ROWH)
+    m:Show()
+end
+
+function Options:ToggleChanMenu()
+    if not oframe then return end
+    if oframe.chanMenu:IsShown() then oframe.chanMenu:Hide() else oframe.chanMenu:Show() end
+end
+
+function Options:RefreshState()
+    if not oframe then return end
+    for i, cb in ipairs(oframe.checks) do
+        cb:SetChecked(OPTION_ROWS[i][2]() and true or false)
+    end
+    oframe.chanBtn:SetText(gprefs().announceChannel or "RAID")
+    local master = CRL.Session:MasterName()
+    oframe.masterBtn:SetText(master and CRL.ShortName(master) or "— none —")
+    if CRL.Session:CanDesignateMaster() then
+        oframe.masterBtn:Enable(); oframe.masterHint:Hide()
+    else
+        oframe.masterBtn:Disable(); oframe.masterHint:Show()
+    end
+end
+
+function Options:Toggle()
+    self:Build()
+    if oframe:IsShown() then oframe:Hide() else self:RefreshState(); oframe:Show() end
+end
+
+-- ===========================================================================
+-- Bid window — the "normal" window everyone uses to place a selection.
+-- One line per item: icon | item | response dropdown | note.
+-- ===========================================================================
+local Bid = {}
+CRL.ui.Bid = Bid
+
+local bframe
+local bRows = {}
+
+-- The master bids on their own live session; everyone else on the synced mirror.
+function Bid:Session()
+    if CRL.Session:IsMaster() then return CRL.Session:ViewSession() end
+    return CRL.Comms.clientSession
+end
+
+local function bidRow(i)
+    local row = bRows[i]
+    if row then return row end
+    row = CreateFrame("Frame", nil, bframe.content)
+    row:SetHeight(ICON)
+
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(ICON, ICON)
+    row.icon:SetPoint("TOPLEFT", 0, 0)
+    row.iconBtn = CreateFrame("Button", nil, row)
+    row.iconBtn:SetAllPoints(row.icon)
+    row.iconBtn:SetScript("OnEnter", itemTooltip)
+    row.iconBtn:SetScript("OnLeave", hideTooltip)
+
+    row.title = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.title:SetJustifyH("LEFT")
+    row.titleBtn = CreateFrame("Button", nil, row)
+    row.titleBtn:SetScript("OnEnter", itemTooltip)
+    row.titleBtn:SetScript("OnLeave", hideTooltip)
+
+    row.status = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.status:SetJustifyH("RIGHT")
+
+    row.dropBtn = CreateFrame("Button", nil, row)
+    row.dropBtn:SetHeight(20)
+    row.dropBtn.bg = row.dropBtn:CreateTexture(nil, "BACKGROUND")
+    row.dropBtn.bg:SetAllPoints(); row.dropBtn.bg:SetColorTexture(0, 0, 0, 0.4)
+    row.dropBtn.border = CreateFrame("Frame", nil, row.dropBtn, "BackdropTemplate")
+    row.dropBtn.border:SetAllPoints()
+    row.dropBtn.border:SetBackdrop({ edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+    row.dropBtn.border:SetBackdropBorderColor(0.4, 0.4, 0.4, 0.8)
+    row.dropBtn.text = row.dropBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.dropBtn.text:SetPoint("LEFT", 5, 0); row.dropBtn.text:SetPoint("RIGHT", -4, 0)
+    row.dropBtn.text:SetJustifyH("LEFT")
+    row.dropBtn:SetScript("OnClick", function(self) Bid:ToggleRespMenu(self) end)
+    row.dropBtn:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.25, 0.25, 0.25, 0.6) end)
+    row.dropBtn:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0, 0, 0, 0.4) end)
+
+    row.cnote = CreateFrame("EditBox", nil, row, "InputBoxTemplate")
+    row.cnote:SetAutoFocus(false); row.cnote:SetHeight(18)
+    row.cnote:SetFontObject("GameFontHighlightSmall")
+    row.cnote:SetScript("OnTextChanged", function(self, userInput)
+        if userInput and self.uid then CRL.Comms:QueueNote(self.uid, self:GetText()) end
+    end)
+    row.cnote:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    row.cnote:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    row.cnote:SetScript("OnEditFocusLost", function(self)
+        if self.uid then CRL.Comms:SubmitNote(self.uid, self:GetText()) end
+    end)
+
+    bRows[i] = row
+    return row
+end
+
+local function fillBidRow(row, item, contentWidth)
+    row.link = item.link
+    row.iconBtn.link = item.link
+    row.titleBtn.link = item.link
+    row.icon:SetTexture(item.texture or 134400)
+
+    local ilvl = item.ilvl and (" |cff808080(" .. item.ilvl .. ")|r") or ""
+    row.title:ClearAllPoints()
+    row.title:SetPoint("LEFT", row, "LEFT", ICON + 6, 0)
+    row.titleBtn:SetAllPoints(row.title)
+
+    if item.status == "ASSIGNED" then
+        row.title:SetWidth(contentWidth - ICON - 140)
+        row.title:SetText((item.link or item.name or "Item") .. ilvl)
+        row.status:ClearAllPoints(); row.status:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+        row.status:SetText("|cff40ff40Won by " .. CRL.ShortName(item.winner or "?") .. "|r")
+        row.status:Show(); row.dropBtn:Hide(); row.cnote:Hide()
+        return
+    end
+    row.status:Hide()
+
+    local noteW, dropW, gap = 130, 78, 6
+    local noteLeft = contentWidth - noteW - 4
+    local dropLeft = noteLeft - gap - dropW
+    row.title:SetWidth(math.max(40, dropLeft - gap - (ICON + 6)))
+    row.title:SetText((item.link or item.name or "Item") .. ilvl)
+
+    local myResp = CRL.Comms:MyResp(item.uid)
+    row.dropBtn:ClearAllPoints(); row.dropBtn:SetPoint("LEFT", row, "LEFT", dropLeft, 0)
+    row.dropBtn:SetWidth(dropW)
+    local label = myResp and (CRL.RESP_LABEL[myResp] or myResp) or "Select"
+    local color = myResp and CRL.RESP_COLOR[myResp] or "ffaaaaaa"
+    row.dropBtn.text:SetText(CRL.Colorize(color, label) .. "  |cff808080v|r")
+    row.dropBtn.uid = item.uid
+    row.dropBtn:Show()
+
+    row.cnote.uid = item.uid
+    if not row.cnote:HasFocus() then row.cnote:SetText(CRL.Comms:MyNote(item.uid)) end
+    row.cnote:ClearAllPoints()
+    row.cnote:SetPoint("LEFT", row, "LEFT", noteLeft, 0)
+    row.cnote:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    row.cnote:Show()
+end
+
+function Bid:Build()
+    if bframe then return end
+    bframe = CreateFrame("Frame", "CafeRaidLootBid", UIParent, "BackdropTemplate")
+    bframe:SetSize(440, 380)
+    bframe:SetFrameStrata("HIGH")
+    bframe:SetClampedToScreen(true)
+    bframe:SetMovable(true); bframe:SetResizable(true); bframe:EnableMouse(true)
+    bframe:RegisterForDrag("LeftButton")
+    if bframe.SetResizeBounds then bframe:SetResizeBounds(MIN_W, MIN_H, MAX_W, MAX_H) end
+    bframe:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 24,
+        insets = { left = 6, right = 6, top = 6, bottom = 6 },
+    })
+    local cw = CRL.db.char.bidWindow or {}
+    bframe:SetScript("OnDragStart", bframe.StartMoving)
+    bframe:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local point, _, relPoint, x, y = self:GetPoint()
+        CRL.db.char.bidWindow = CRL.db.char.bidWindow or {}
+        CRL.db.char.bidWindow.position = { point = point, relPoint = relPoint, x = x, y = y }
+    end)
+    if cw.position then
+        bframe:SetPoint(cw.position.point, UIParent, cw.position.relPoint, cw.position.x, cw.position.y)
+    else
+        bframe:SetPoint("CENTER", -260, 0)
+    end
+    if cw.size then bframe:SetSize(cw.size.w, cw.size.h) end
+
+    bframe.title = bframe:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    bframe.title:SetPoint("TOPLEFT", PAD, -PAD)
+    bframe.title:SetText("CafeRaidLoot — Bids")
+    bframe.close = CreateFrame("Button", nil, bframe, "UIPanelCloseButton")
+    bframe.close:SetPoint("TOPRIGHT", -4, -4)
+    bframe.subtitle = bframe:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    bframe.subtitle:SetPoint("TOPLEFT", bframe.title, "BOTTOMLEFT", 0, -4)
+    bframe.subtitle:SetJustifyH("LEFT")
+
+    bframe.scroll = CreateFrame("ScrollFrame", "CafeRaidLootBidScroll", bframe, "UIPanelScrollFrameTemplate")
+    bframe.scroll:SetPoint("TOPLEFT", bframe.subtitle, "BOTTOMLEFT", 0, -8)
+    bframe.scroll:SetPoint("BOTTOMRIGHT", bframe, "BOTTOMRIGHT", -30, PAD + 8)
+    bframe.content = CreateFrame("Frame", nil, bframe.scroll)
+    bframe.content:SetSize(1, 1)
+    bframe.scroll:SetScrollChild(bframe.content)
+    bframe.empty = bframe.content:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    bframe.empty:SetPoint("TOPLEFT", 4, -4)
+    bframe.empty:SetText("No loot to bid on yet.")
+
+    bframe.grip = CreateFrame("Button", nil, bframe)
+    bframe.grip:SetSize(16, 16)
+    bframe.grip:SetPoint("BOTTOMRIGHT", -4, 4)
+    bframe.grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    bframe.grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    bframe.grip:RegisterForDrag("LeftButton")
+    bframe.grip:SetScript("OnDragStart", function()
+        local left, top = bframe:GetLeft(), bframe:GetTop()
+        bframe:ClearAllPoints()
+        bframe:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+        bframe:StartSizing("BOTTOMRIGHT")
+    end)
+    bframe.grip:SetScript("OnDragStop", function()
+        bframe:StopMovingOrSizing()
+        CRL.db.char.bidWindow = CRL.db.char.bidWindow or {}
+        CRL.db.char.bidWindow.size = { w = bframe:GetWidth(), h = bframe:GetHeight() }
+        local point, _, relPoint, x, y = bframe:GetPoint()
+        CRL.db.char.bidWindow.position = { point = point, relPoint = relPoint, x = x, y = y }
+        Bid:Refresh()
+    end)
+
+    -- Response dropdown shared by the rows.
+    bframe.respMenu = CreateFrame("Frame", nil, bframe, "BackdropTemplate")
+    bframe.respMenu:SetFrameStrata("FULLSCREEN_DIALOG")
+    bframe.respMenu:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    bframe.respMenu:Hide()
+    do
+        local opts = {
+            { resp = "BIS" }, { resp = "UPGRADE" }, { resp = "OS" },
+            { resp = "PASS" }, { resp = nil, label = "Clear" },
+        }
+        local W, ROWH, PAD2 = 90, 18, 6
+        for i, opt in ipairs(opts) do
+            local b = CreateFrame("Button", nil, bframe.respMenu)
+            b:SetSize(W - PAD2 * 2, ROWH)
+            b:SetPoint("TOPLEFT", bframe.respMenu, "TOPLEFT", PAD2, -(PAD2 + (i - 1) * ROWH))
+            b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.text:SetPoint("LEFT", 2, 0)
+            local color = opt.resp and CRL.RESP_COLOR[opt.resp] or "ffcccccc"
+            b.text:SetText(CRL.Colorize(color, opt.label or CRL.RESP_LABEL[opt.resp] or opt.resp))
+            local hl = b:CreateTexture(nil, "HIGHLIGHT"); hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.12)
+            b:SetScript("OnClick", function()
+                CRL.Comms:SubmitBid(bframe.respMenu.uid, opt.resp)
+                bframe.respMenu:Hide()
+                Bid:Refresh()
+            end)
+        end
+        bframe.respMenu:SetSize(W, PAD2 * 2 + #opts * ROWH)
+    end
+
+    bframe:Hide()  -- start hidden so Toggle opens on the first press
+end
+
+function Bid:ToggleRespMenu(dropBtn)
+    local m = bframe.respMenu
+    if m:IsShown() and m.anchorBtn == dropBtn then m:Hide(); return end
+    m.uid = dropBtn.uid
+    m.anchorBtn = dropBtn
+    m:ClearAllPoints()
+    m:SetPoint("TOPLEFT", dropBtn, "BOTTOMLEFT", 0, -2)
+    m:Show()
+end
+
+local bidRefreshScheduled = false
+function Bid:Refresh()
+    if not bframe then return end
+    if bidRefreshScheduled then return end
+    bidRefreshScheduled = true
+    C_Timer.After(0, function()
+        bidRefreshScheduled = false
+        if bframe then Bid:DoRefresh() end
+    end)
+end
+
+function Bid:DoRefresh()
+    if not bframe then return end
+    local session = self:Session()
+    local contentWidth = bframe.scroll:GetWidth()
+    bframe.content:SetWidth(contentWidth)
+
+    local items = session and session.items or {}
+    local shown, y = 0, 0
+    for _, item in ipairs(items) do
+        if not item.traded then
+            shown = shown + 1
+            local row = bidRow(shown)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", bframe.content, "TOPLEFT", 0, y)
+            row:SetPoint("TOPRIGHT", bframe.content, "TOPRIGHT", 0, y)
+            fillBidRow(row, item, contentWidth)
+            row:Show()
+            y = y - (ICON + ROW_GAP)
+        end
+    end
+    for i = shown + 1, #bRows do bRows[i]:Hide() end
+    bframe.empty:SetShown(shown == 0)
+    bframe.content:SetHeight(math.max(1, -y))
+
+    local zone = session and session.zoneName or ""
+    local host = (session and session.host)
+        and ("  |cff808080loot: " .. CRL.ShortName(session.host) .. "|r") or ""
+    bframe.subtitle:SetText((zone ~= "" and zone or "No loot session") .. host)
+end
+
+function Bid:Show()
+    self:Build()
+    bframe:Show()
+    self:Refresh()
+end
+
+function Bid:Hide() if bframe then bframe:Hide() end end
+
+function Bid:Toggle()
+    self:Build()
+    if bframe:IsShown() then bframe:Hide() else self:Show() end
 end

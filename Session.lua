@@ -103,7 +103,7 @@ function Session:OnGUIDSeen(guid)
 
     -- Only refresh on a real change — not on every mob we target/kill, which
     -- otherwise rebuilds the rows and makes the timers flicker.
-    if changed and CRL.ui.Window then CRL.ui.Window:Refresh() end
+    if changed then CRL.RefreshUI() end
 end
 
 function Session:OnCombatLog()
@@ -117,7 +117,7 @@ end
 function Session:OnZoneChanged()
     local s = runState()
     s.zoneName = GetRealZoneText() or s.zoneName
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    CRL.RefreshUI()
 end
 
 -- ---------------------------------------------------------------------------
@@ -163,7 +163,7 @@ function Session:SetView(id)
     -- so already-gone items are flagged traded and not pushed to clients.
     self:SweepTradedItems()
     if CRL.Comms then CRL.Comms:BroadcastSession() end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    CRL.RefreshUI()
 end
 
 function Session:EnsureActiveSession()
@@ -208,7 +208,50 @@ end
 -- ---------------------------------------------------------------------------
 -- Host eligibility + auto-add of freshly looted epic+ BoP items.
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- Session master (elected by the raid leader, synced to the group) + officers.
+-- ---------------------------------------------------------------------------
+function Session:MasterName()
+    return CRL.db.global.masterName
+end
+
+local function sameName(a, b)
+    return a and b and CRL.ShortName(a):lower() == CRL.ShortName(b):lower()
+end
+
+function Session:IsMaster()
+    return sameName(CRL.db.global.masterName, CRL.PlayerName())
+end
+
+-- Only the raid/party leader may elect the master.
+function Session:CanDesignateMaster()
+    if IsInRaid() or IsInGroup() then return UnitIsGroupLeader("player") end
+    return true  -- solo (testing)
+end
+
+-- Set the elected master (RL action): persist locally + tell the group.
+function Session:SetMaster(name)
+    CRL.db.global.masterName = name
+    if CRL.Comms then CRL.Comms:BroadcastMaster(name) end
+    CRL.RefreshUI()
+    if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
+end
+
+-- Officer = can edit officer notes (a guild rank permission). Used to let
+-- officers open the master window read-only for Discord input.
+function Session:AmIOfficer()
+    if IsInGuild and not IsInGuild() then return false end
+    if C_GuildInfo and C_GuildInfo.IsGuildOfficer then
+        local ok = C_GuildInfo.IsGuildOfficer()
+        if ok ~= nil then return ok end
+    end
+    return (CanEditOfficerNote and CanEditOfficerNote()) or false
+end
+
 function Session:IsHostEligible()
+    -- Once a master is elected, only that person hosts.
+    if CRL.db.global.masterName then return self:IsMaster() end
+    if CRL.db.char.hostMode then return true end        -- explicitly designated host
     if CRL.db.global.prefs.testMode then return true end
     if GetLootMethod and GetLootMethod() == "master" then
         -- The master looter is the natural host.
@@ -304,7 +347,7 @@ local function addResolvedItem(session, bag, slot, link)
     -- Only push to clients when the host is presenting the live session; if
     -- they've pinned a past session, capture is silent until they follow again.
     if CRL.Comms and CRL.Session:IsViewingCapture() then CRL.Comms:BroadcastAddItem(item) end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    CRL.RefreshUI()
     return true
 end
 
@@ -391,6 +434,36 @@ function Session:OnItemInfoReceived()
     if #pendingLoot > 0 then scheduleScan() end
 end
 
+-- Master manually adds an item they alt-clicked in their bags. Bypasses the
+-- epic+/trade-window gates (an explicit add), but must be in the bags.
+-- Alt-click only gives us the item *link*, not which slot — so for duplicates
+-- (e.g. several tier tokens) we add the first physical copy (by GUID) that
+-- isn't in the session yet, so repeated alt-clicks add each one in turn.
+function Session:ManualAddByLink(link)
+    if not link or not self:IsHostEligible() then return end
+    if not link:find("|Hitem:") then return end
+    local session = self:ViewSession() or self:EnsureActiveSession()
+    local found = false
+    for bag = 0, 4 do
+        local n = GetContainerNumSlots and GetContainerNumSlots(bag) or 0
+        for slot = 1, n do
+            if GetContainerItemLink(bag, slot) == link then
+                found = true
+                local guid = itemGUIDFor(bag, slot)
+                if not sessionHasItem(session, guid, link)
+                   and addResolvedItem(session, bag, slot, link) then
+                    print("|cff38c24fCafeRaidLoot:|r added " .. link .. " to the session.")
+                    return
+                end
+            end
+        end
+    end
+    if found then
+        print("|cff38c24fCafeRaidLoot:|r every copy of that item is already in the session.")
+    end
+    -- Not in bags at all → the alt-click was on something else; ignore silently.
+end
+
 -- ---------------------------------------------------------------------------
 -- Mutations (host side) + bid recording.
 -- ---------------------------------------------------------------------------
@@ -401,7 +474,7 @@ function Session:RemoveItem(uid)
         if item.uid == uid then
             table.remove(session.items, i)
             if CRL.Comms then CRL.Comms:BroadcastDeleteItem(uid) end
-            if CRL.ui.Window then CRL.ui.Window:Refresh() end
+            CRL.RefreshUI()
             return
         end
     end
@@ -418,9 +491,32 @@ function Session:AssignItem(uid, winner)
     else
         item.status = "ASSIGNED"
         item.winner = winner
+        self:AnnounceAssignment(item)
     end
     if CRL.Comms then CRL.Comms:BroadcastAssign(uid, item.winner) end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    CRL.RefreshUI()
+end
+
+-- Announce an assignment to the configured chat channel.
+function Session:AnnounceAssignment(item)
+    local prefs = CRL.db.global.prefs
+    if not prefs.announce or not item or not item.winner then return end
+    local channel = prefs.announceChannel or "RAID"
+    -- RAID_WARNING requires lead/assist; fall back to RAID otherwise.
+    if channel == "RAID_WARNING" and IsInRaid()
+       and not (UnitIsGroupLeader("player") or (UnitIsGroupAssistant and UnitIsGroupAssistant("player"))) then
+        channel = "RAID"
+    end
+    -- RAID/PARTY need a group; downgrade to SAY if solo (e.g. testing).
+    if (channel == "RAID" or channel == "RAID_WARNING") and not IsInRaid() then
+        channel = IsInGroup() and "PARTY" or "SAY"
+    elseif channel == "PARTY" and not IsInGroup() then
+        channel = "SAY"
+    end
+    local bid = item.bids[item.winner]
+    local respStr = (bid and bid.resp) and (" (" .. (CRL.RESP_LABEL[bid.resp] or bid.resp) .. ")") or ""
+    local msg = (item.link or item.name or "Item") .. " -> " .. CRL.ShortName(item.winner) .. respStr
+    pcall(SendChatMessage, msg, channel)
 end
 
 -- Host applies an incoming bid from a client (or the local player). A bid is a
@@ -436,7 +532,9 @@ function Session:RecordBid(player, uid, resp, equipped, note)
     else
         item.bids[player] = { resp = resp, equipped = equipped or {}, note = note or "" }
     end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    CRL.RefreshUI()
+    -- Push updated bids to officers viewing the master window (throttled).
+    if CRL.Comms then CRL.Comms:ScheduleSessionBroadcast() end
 end
 
 -- ---------------------------------------------------------------------------
@@ -543,7 +641,7 @@ function Session:SweepTradedItems()
     end
     if #swept > 0 then
         if CRL.Comms then CRL.Comms:BroadcastTraded(swept) end  -- one batched message
-        if CRL.ui.Window then CRL.ui.Window:Refresh() end
+        CRL.RefreshUI()
     end
 end
 

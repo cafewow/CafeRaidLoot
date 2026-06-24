@@ -18,6 +18,7 @@ local T_SYNCREQ  = "SYNCREQ"   -- client -> host: send me the current items
 local T_SYNCRESP = "SYNCRESP"  -- host -> client: full item list
 local T_BID      = "BID"       -- client -> host: my response + equipped
 local T_TRADED   = "TRADED"    -- host -> raid: item traded out, hide it
+local T_MASTER   = "MASTER"    -- RL -> raid: elected session master name
 
 -- Client-side mirror of the host's session. Same shape the UI renders for a
 -- hosted session, plus `myResp` per uid for the local player's own pick.
@@ -41,12 +42,14 @@ local function send(t, payload, channel, target)
     AceComm:SendCommMessage(PREFIX, msg, channel, target)
 end
 
--- A network-safe slim copy of an item (no private bid data).
+-- A network copy of an item. Includes bids so officers can view the master
+-- window; raiders' bid window simply ignores other players' bids.
 local function slimItem(item)
     return {
         uid = item.uid, link = item.link, name = item.name,
         texture = item.texture, ilvl = item.ilvl, equipLoc = item.equipLoc,
         status = item.status, winner = item.winner, lootedAt = item.lootedAt,
+        bids = item.bids,
     }
 end
 
@@ -81,7 +84,7 @@ function Comms:BroadcastOpen()
     local session = CRL.Session:ViewSession() or CRL.Session:EnsureActiveSession()
     send(T_OPEN, { zoneName = session.zoneName, note = session.note }, channel)
     self:BroadcastSession()
-    if CRL.ui.Window then CRL.ui.Window:Show() end
+    if CRL.ui.Bid then CRL.ui.Bid:Show() end  -- open the master's own bid window too
     return true
 end
 
@@ -116,13 +119,68 @@ function Comms:BroadcastTraded(uids)
     send(T_TRADED, { uids = uids }, channel)
 end
 
+-- RL announces the elected session master to the whole group.
+function Comms:BroadcastMaster(name)
+    local channel = currentChannel()
+    if not channel then return end
+    send(T_MASTER, { name = name }, channel)
+end
+
+-- Coalesce frequent session re-broadcasts (e.g. a flurry of bids) into at most
+-- one full sync every ~1.5s, so officers' master windows stay current cheaply.
+local sessionBroadcastPending = false
+function Comms:ScheduleSessionBroadcast()
+    if sessionBroadcastPending then return end
+    sessionBroadcastPending = true
+    C_Timer.After(1.5, function()
+        sessionBroadcastPending = false
+        Comms:BroadcastSession()
+    end)
+end
+
 -- ---------------------------------------------------------------------------
--- Client actions
+-- Client actions (also used by the master bidding on their own session).
 -- ---------------------------------------------------------------------------
+
+-- The master's own bid lives directly in their session's item.bids[self]; a
+-- client's lives in clientSession.myResp/myNote. These getters hide that.
+function Comms:MyResp(uid)
+    if CRL.Session:IsMaster() then
+        local item = CRL.Session:ItemByUid(CRL.Session:ViewSession(), uid)
+        local b = item and item.bids[CRL.PlayerName()]
+        return b and b.resp
+    end
+    local cs = self.clientSession
+    return cs and cs.myResp and cs.myResp[uid]
+end
+
+function Comms:MyNote(uid)
+    if CRL.Session:IsMaster() then
+        local item = CRL.Session:ItemByUid(CRL.Session:ViewSession(), uid)
+        local b = item and item.bids[CRL.PlayerName()]
+        return (b and b.note) or ""
+    end
+    local cs = self.clientSession
+    return (cs and cs.myNote and cs.myNote[uid]) or ""
+end
+
+-- Master records their own bid locally (keeping the existing note/resp for the
+-- field we're not changing).
+local function masterSelfBid(uid, resp, note)
+    local item = CRL.Session:ItemByUid(CRL.Session:ViewSession(), uid)
+    if not item then return end
+    local me = CRL.PlayerName()
+    local b = item.bids[me]
+    if resp == "__keep__" then resp = b and b.resp end
+    if note == "__keep__" then note = b and b.note end
+    CRL.Session:RecordBid(me, uid, resp, CRL.EquippedFor(item.equipLoc), note)
+    if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
+end
 
 -- Record the local player's response choice, then push the bid immediately
 -- (a discrete click, not spammy).
 function Comms:SubmitBid(uid, resp)
+    if CRL.Session:IsMaster() then return masterSelfBid(uid, resp, "__keep__") end
     local cs = self.clientSession
     if cs then cs.myResp = cs.myResp or {}; cs.myResp[uid] = resp end
     self:SendBid(uid)
@@ -137,6 +195,8 @@ local notePending = {}
 local noteTimerRunning = false
 
 function Comms:QueueNote(uid, text)
+    -- Master commits notes on focus-loss/enter (SubmitNote); no throttle needed.
+    if CRL.Session:IsMaster() then return end
     local cs = self.clientSession
     if cs then cs.myNote = cs.myNote or {}; cs.myNote[uid] = text or "" end
     notePending[uid] = true
@@ -153,6 +213,7 @@ end
 
 -- Immediate note send (Enter / focus lost). Still gated on interest.
 function Comms:SubmitNote(uid, text)
+    if CRL.Session:IsMaster() then return masterSelfBid(uid, "__keep__", text or "") end
     local cs = self.clientSession
     if cs then cs.myNote = cs.myNote or {}; cs.myNote[uid] = text or "" end
     notePending[uid] = nil
@@ -182,7 +243,7 @@ function Comms:SendBid(uid)
     local note = (resp and resp ~= "PASS" and cs.myNote and cs.myNote[uid]) or ""
     send(T_BID, { uid = uid, resp = resp, equipped = CRL.EquippedFor(equipLoc), note = note },
         "WHISPER", cs.host)
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
 end
 
 function Comms:RequestSync()
@@ -211,16 +272,19 @@ local function clientItemByUid(cs, uid)
     return nil
 end
 
+local function refreshUI()
+    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
+end
+
 local handlers = {}
 
 handlers[T_OPEN] = function(p, sender)
     local cs = ensureClientSession(sender)
     cs.zoneName = p.zoneName
     cs.note = p.note or ""
-    if CRL.ui.Window then
-        CRL.ui.Window:Show()
-        CRL.ui.Window:Refresh()
-    end
+    if CRL.ui.Bid then CRL.ui.Bid:Show() end  -- "loot ready" → open raiders' bid window
+    refreshUI()
     Comms:RequestSync()
 end
 
@@ -234,7 +298,7 @@ handlers[T_ADD] = function(p, sender)
             cs.items[#cs.items + 1] = p.item
         end
     end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    refreshUI()
 end
 
 handlers[T_DEL] = function(p, sender)
@@ -243,12 +307,12 @@ handlers[T_DEL] = function(p, sender)
     for i, item in ipairs(cs.items) do
         if item.uid == p.uid then table.remove(cs.items, i) break end
     end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    refreshUI()
 end
 
 handlers[T_CLEAR] = function(p, sender)
     if Comms.clientSession then Comms.clientSession.items = {} end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    refreshUI()
 end
 
 handlers[T_ASSIGN] = function(p, sender)
@@ -260,7 +324,7 @@ handlers[T_ASSIGN] = function(p, sender)
         item.status = p.winner and "ASSIGNED" or "BIDDING"
         item.winner = p.winner
     end
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    refreshUI()
 end
 
 handlers[T_TRADED] = function(p, sender)
@@ -270,7 +334,15 @@ handlers[T_TRADED] = function(p, sender)
         local item = clientItemByUid(cs, uid)
         if item then item.traded = true end
     end
+    refreshUI()
+end
+
+-- Anyone learns who the elected master is. (Trusting the RL; we don't hard-gate
+-- on sender being leader so a late re-broadcast still propagates.)
+handlers[T_MASTER] = function(p, sender)
+    CRL.db.global.masterName = p.name
     if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
 end
 
 -- Host receives a client's bid.
@@ -289,7 +361,7 @@ handlers[T_SYNCRESP] = function(p, sender)
     cs.items = p.items or {}
     cs.zoneName = p.zoneName
     cs.note = p.note or ""
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    refreshUI()
 end
 
 function Comms:Init()

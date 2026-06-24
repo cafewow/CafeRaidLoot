@@ -11,10 +11,13 @@ CRL.Core = Core
 local defaults = {
     global = {
         sessions = {},          -- [sessionId] = session table (see Session.lua)
+        masterName = nil,        -- RL-elected session master (synced to the group)
         activeSessionId = nil,   -- the session the host is currently filling
         prefs = {
             autoAdd = true,      -- host auto-captures epic+ loot it picks up
             autoTrade = true,    -- drop assigned items into the trade window
+            announce = true,     -- announce assignments to chat
+            announceChannel = "RAID",  -- RAID_WARNING|RAID|PARTY|GUILD|OFFICER|SAY
             minQuality = CRL.QUALITY_EPIC,
             -- Test mode: capture loot in dungeons too, ignore host/trade-window
             -- gates, and lower the quality bar so common drops qualify. For
@@ -26,6 +29,7 @@ local defaults = {
     },
     char = {
         showTraded = false,      -- host: show traded items too, vs only untraded
+        hostMode = false,        -- act as loot host regardless of RL/ML status
         viewSessionId = nil,     -- host: pinned view session; nil = follow live
         window = {
             position = nil,      -- { point, relPoint, x, y }; nil → center
@@ -44,6 +48,15 @@ function Core:OnInitialize()
     self:RegisterChatCommand("caferaidloot", "SlashHandler")
 
     if CRL.Comms and CRL.Comms.Init then CRL.Comms:Init() end
+
+    -- Alt+click an item in your bags to add it to the session (master only).
+    -- HandleModifiedItemClick is the common entry point for modified item clicks
+    -- across the default bags and most bag addons.
+    if HandleModifiedItemClick then
+        hooksecurefunc("HandleModifiedItemClick", function(link)
+            if IsAltKeyDown() and link then CRL.Session:ManualAddByLink(link) end
+        end)
+    end
 
     eventFrame = CreateFrame("Frame", "CafeRaidLootEventFrame")
     eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
@@ -90,9 +103,12 @@ end
 
 function Core:SlashHandler(input)
     input = (input or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-    if input == "" or input == "show" or input == "toggle" then
+    if input == "" or input == "show" or input == "toggle" or input == "bid" then
+        CRL.ui.Bid:Toggle()
+    elseif input == "master" then
         CRL.ui.Window:Toggle()
     elseif input == "hide" or input == "close" then
+        CRL.ui.Bid:Hide()
         CRL.ui.Window:Hide()
     elseif input == "open" then
         local ok, err = CRL.Comms:BroadcastOpen()
@@ -105,6 +121,8 @@ function Core:SlashHandler(input)
     elseif input == "history" then
         CRL.ui.Window:Show()
         CRL.ui.Window:ShowHistory()
+    elseif input == "options" or input == "config" then
+        CRL.ui.Options:Toggle()
     elseif input == "autoadd on" or input == "autoadd" then
         CRL.db.global.prefs.autoAdd = true
         self:Print("Auto-add epic+ loot: on.")
@@ -132,6 +150,6 @@ function Core:SlashHandler(input)
         CRL.db.global.debug = false
         self:Print("Debug: off.")
     else
-        self:Print("Usage: /crl [show | open | clear | history | autoadd on|off | autotrade on|off | test on|off | debug on|off]")
+        self:Print("Usage: /crl [show(bid) | master | open | clear | history | options | autoadd on|off | autotrade on|off | test on|off | debug on|off]")
     end
 end

@@ -30,6 +30,13 @@ function CRL.Colorize(hex, text)
     return "|c" .. hex .. tostring(text) .. "|r"
 end
 
+-- Refresh both windows (master + bid). Local actions must update both, since
+-- only inbound comms went through Comms' two-window refresh.
+function CRL.RefreshUI()
+    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
+end
+
 function CRL.PlayerName()
     local name, realm = UnitFullName("player")
     if realm and realm ~= "" then return name .. "-" .. realm end
