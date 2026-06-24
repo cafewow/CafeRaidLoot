@@ -538,29 +538,6 @@ function Session:RecordBid(player, uid, resp, equipped, note)
 end
 
 -- ---------------------------------------------------------------------------
--- Trade-window helpers.
--- ---------------------------------------------------------------------------
-function Session:RemainingFor(item)
-    if not item or not item.lootedAt then return nil end
-    return CRL.TRADE_WINDOW - (time() - item.lootedAt)
-end
-
--- Smallest remaining trade time across still-biddable items (the one about to
--- expire), or nil if nothing is pending.
-function Session:LowestTradeRemaining()
-    local session = self:ViewSession()
-    if not session then return nil end
-    local lowest
-    for _, item in ipairs(session.items) do
-        if item.status == "BIDDING" then
-            local r = self:RemainingFor(item)
-            if r and (not lowest or r < lowest) then lowest = r end
-        end
-    end
-    return lowest
-end
-
--- ---------------------------------------------------------------------------
 -- Auto-trade: when the host opens a trade with someone they've assigned loot
 -- to, drop those items straight into the trade window (max 6 trade slots).
 -- ---------------------------------------------------------------------------
@@ -624,23 +601,22 @@ function Session:OnTradeClosed()
     C_Timer.After(0.5, function() CRL.Session:SweepTradedItems() end)
 end
 
+-- Flag items no longer in our bags as traded (kept, but hidden). Sessions are
+-- account-wide, so only sweep one we actually looted — comparing on short name
+-- since PlayerName() may gain/lose a realm suffix between calls.
 function Session:SweepTradedItems()
     local session = self:ViewSession()
     if not session then return end
-    -- Only valid against the bags of the player who looted the session — these
-    -- sessions are account-wide, so don't sweep someone else's items vs our bags.
-    if session.host and session.host ~= CRL.PlayerName() then return end
+    if session.host and not sameName(session.host, CRL.PlayerName()) then return end
     local swept = {}
     for _, item in ipairs(session.items) do
-        -- Any item no longer in our bags is gone (traded/handled), assigned or
-        -- not — flag it. The record is kept; it's just hidden from the window.
         if not item.traded and not findItemInBags(item) then
             item.traded = true
             swept[#swept + 1] = item.uid
         end
     end
     if #swept > 0 then
-        if CRL.Comms then CRL.Comms:BroadcastTraded(swept) end  -- one batched message
+        if CRL.Comms then CRL.Comms:BroadcastTraded(swept) end
         CRL.RefreshUI()
     end
 end

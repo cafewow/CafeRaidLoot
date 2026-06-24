@@ -20,9 +20,8 @@ local T_BID      = "BID"       -- client -> host: my response + equipped
 local T_TRADED   = "TRADED"    -- host -> raid: item traded out, hide it
 local T_MASTER   = "MASTER"    -- RL -> raid: elected session master name
 
--- Client-side mirror of the host's session. Same shape the UI renders for a
--- hosted session, plus `myResp` per uid for the local player's own pick.
--- Not persisted: the host owns the truth and re-syncs on open.
+-- Mirror of the master's session for clients/officers, plus `myResp`/`myNote`
+-- per uid. Not persisted: the master owns the truth and re-syncs on open.
 Comms.clientSession = nil
 
 local function currentChannel()
@@ -180,7 +179,8 @@ end
 -- Record the local player's response choice, then push the bid immediately
 -- (a discrete click, not spammy).
 function Comms:SubmitBid(uid, resp)
-    if CRL.Session:IsMaster() then return masterSelfBid(uid, resp, "__keep__") end
+    -- A nil resp is a "Clear" — drop the note too so the bid is fully removed.
+    if CRL.Session:IsMaster() then return masterSelfBid(uid, resp, resp == nil and nil or "__keep__") end
     local cs = self.clientSession
     if cs then cs.myResp = cs.myResp or {}; cs.myResp[uid] = resp end
     self:SendBid(uid)
@@ -345,12 +345,10 @@ handlers[T_MASTER] = function(p, sender)
     if CRL.ui.Bid then CRL.ui.Bid:Refresh() end
 end
 
--- Host receives a client's bid.
 handlers[T_BID] = function(p, sender)
     CRL.Session:RecordBid(sender, p.uid, p.resp, p.equipped, p.note)
 end
 
--- Host receives a sync request; reply with the full current item list.
 handlers[T_SYNCREQ] = function(p, sender)
     local payload = viewSessionPayload()
     if payload then send(T_SYNCRESP, payload, "WHISPER", sender) end

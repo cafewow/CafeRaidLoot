@@ -125,59 +125,16 @@ local function acquireRow(index)
     row.titleBtn:SetScript("OnEnter", itemTooltip)
     row.titleBtn:SetScript("OnLeave", hideTooltip)
 
-    row.timer = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.timer:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
-    row.timer:SetJustifyH("LEFT")
-
     row.status = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.status:SetPoint("LEFT", row.timer, "RIGHT", 8, 0)
+    row.status:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -5)
     row.status:SetJustifyH("LEFT")
 
     row.remove = CreateFrame("Button", nil, row, "UIPanelCloseButton")
     row.remove:SetSize(20, 20)
     row.remove:SetPoint("TOPRIGHT", row, "TOPRIGHT", 0, 2)
 
-    row.respButtons = {}    -- client: BIS/Upgrade/OS/Pass
-    row.bidLines = {}       -- host: clickable bidder rows
+    row.bidLines = {}
 
-    -- Client: free-text note sent to the master looter with the bid.
-    row.cnote = CreateFrame("EditBox", nil, row, "InputBoxTemplate")
-    row.cnote:SetAutoFocus(false)
-    row.cnote:SetHeight(18)
-    row.cnote:SetFontObject("GameFontHighlightSmall")
-    -- Live typing: throttled send (only when userInput, so programmatic
-    -- SetText during Refresh doesn't trigger a whisper).
-    row.cnote:SetScript("OnTextChanged", function(self, userInput)
-        if userInput and self.uid then CRL.Comms:QueueNote(self.uid, self:GetText()) end
-    end)
-    row.cnote:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
-    row.cnote:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    -- Commit the final value when the user leaves the field.
-    row.cnote:SetScript("OnEditFocusLost", function(self)
-        if self.uid then CRL.Comms:SubmitNote(self.uid, self:GetText()) end
-    end)
-    row.cnoteLabel = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    row.cnoteLabel:SetText("note:")
-
-    -- Client: response dropdown (replaces the row of BIS/Upgrade/OS/Pass buttons).
-    row.dropBtn = CreateFrame("Button", nil, row)
-    row.dropBtn:SetHeight(20)
-    row.dropBtn.bg = row.dropBtn:CreateTexture(nil, "BACKGROUND")
-    row.dropBtn.bg:SetAllPoints()
-    row.dropBtn.bg:SetColorTexture(0, 0, 0, 0.4)
-    row.dropBtn.border = CreateFrame("Frame", nil, row.dropBtn, "BackdropTemplate")
-    row.dropBtn.border:SetAllPoints()
-    row.dropBtn.border:SetBackdrop({ edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
-    row.dropBtn.border:SetBackdropBorderColor(0.4, 0.4, 0.4, 0.8)
-    row.dropBtn.text = row.dropBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.dropBtn.text:SetPoint("LEFT", 5, 0)
-    row.dropBtn.text:SetPoint("RIGHT", -4, 0)
-    row.dropBtn.text:SetJustifyH("LEFT")
-    row.dropBtn:SetScript("OnClick", function(self) Window:ToggleRespMenu(self) end)
-    row.dropBtn:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.25, 0.25, 0.25, 0.6) end)
-    row.dropBtn:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0, 0, 0, 0.4) end)
-
-    -- Host: column headers for the per-item bidder table.
     row.bidHeader = {}
     for i = 1, 4 do
         local fs = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -188,15 +145,6 @@ local function acquireRow(index)
 
     rowPool[index] = row
     return row
-end
-
-local function getRespButton(row, i)
-    local b = row.respButtons[i]
-    if b then return b end
-    b = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-    b:SetSize(58, 18)
-    row.respButtons[i] = b
-    return b
 end
 
 -- A bidder row in the per-item table: Name | Pick | Note | Wearing. The whole
@@ -263,12 +211,8 @@ local function bidColumns(width)
 end
 
 local function hideExtras(row)
-    for _, b in ipairs(row.respButtons) do b:Hide() end
     for _, b in ipairs(row.bidLines) do b:Hide() end
     for _, fs in ipairs(row.bidHeader) do fs:Hide() end
-    row.cnote:Hide()
-    row.cnoteLabel:Hide()
-    row.dropBtn:Hide()
 end
 
 -- ---------------------------------------------------------------------------
@@ -285,16 +229,13 @@ local function fillCommon(row, item, contentWidth)
     row.titleBtn:SetAllPoints(row.title)
 end
 
--- Host row: timer + status + clickable bidder list (click = assign). canEdit is
--- false for officers (view-only): no remove button, bidder rows don't assign.
+-- Host row: status + clickable bidder list (click = assign). canEdit is false
+-- for officers (view-only): no remove button, bidder rows don't assign.
 local function fillHostRow(row, item, contentWidth, canEdit)
     fillCommon(row, item, contentWidth)
-    row.timer:SetText("")  -- per-item timers removed; session timer lives in the header
     row.remove:SetShown(canEdit)
     row.remove:SetScript("OnClick", function() CRL.Session:RemoveItem(item.uid) end)
 
-    -- Timer text is painted by UpdateTimers (run at the end of DoRefresh and
-    -- once a second) so it's a single source of truth and appears with the row.
     if item.traded then
         row.status:SetText("|cff808080Traded to " .. CRL.ShortName(item.winner or "?") .. "|r")
     elseif item.status == "ASSIGNED" then
@@ -399,64 +340,6 @@ local function fillHostRow(row, item, contentWidth, canEdit)
     row:SetHeight(y + 6)
 end
 
--- Client row: a single line — icon | item | dropdown | note.
-local function fillClientRow(row, item, contentWidth, cs)
-    row.link = item.link
-    row.iconBtn.link = item.link
-    row.titleBtn.link = item.link
-    row.iconBtn:SetScript("OnClick", nil)
-    row.titleBtn:SetScript("OnClick", nil)
-    row.icon:SetTexture(item.texture or 134400)
-    row.remove:Hide()
-    row.timer:SetText("")  -- clients don't show the trade timer
-
-    -- Item title, vertically centred next to the icon.
-    local ilvl = item.ilvl and (" |cff808080(" .. item.ilvl .. ")|r") or ""
-    row.title:ClearAllPoints()
-    row.title:SetPoint("LEFT", row, "LEFT", ICON + 6, 0)
-    row.titleBtn:SetAllPoints(row.title)
-
-    if item.status == "ASSIGNED" then
-        row.title:SetWidth(contentWidth - ICON - 130)
-        row.title:SetText((item.link or item.name or "Item") .. ilvl)
-        row.status:ClearAllPoints()
-        row.status:SetPoint("RIGHT", row, "RIGHT", -8, 0)
-        row.status:SetText("|cff40ff40Won by " .. CRL.ShortName(item.winner or "?") .. "|r")
-        row:SetHeight(ICON)
-        return
-    end
-    row.status:SetText("")
-
-    -- Lay out dropdown + note from the right edge.
-    local noteW, dropW, gap = 130, 78, 6
-    local noteLeft = contentWidth - noteW - 4
-    local dropLeft = noteLeft - gap - dropW
-    row.title:SetWidth(math.max(40, dropLeft - gap - (ICON + 6)))
-    row.title:SetText((item.link or item.name or "Item") .. ilvl)
-
-    -- Dropdown showing the current response.
-    local myResp = cs and cs.myResp and cs.myResp[item.uid]
-    row.dropBtn:ClearAllPoints()
-    row.dropBtn:SetPoint("LEFT", row, "LEFT", dropLeft, 0)
-    row.dropBtn:SetWidth(dropW)
-    local label = myResp and (CRL.RESP_LABEL[myResp] or myResp) or "Select"
-    local color = myResp and CRL.RESP_COLOR[myResp] or "ffaaaaaa"
-    row.dropBtn.text:SetText(CRL.Colorize(color, label) .. "  |cff808080v|r")
-    row.dropBtn.uid = item.uid
-    row.dropBtn:Show()
-
-    -- Note field.
-    row.cnote.uid = item.uid
-    local myNote = (cs and cs.myNote and cs.myNote[item.uid]) or ""
-    if not row.cnote:HasFocus() then row.cnote:SetText(myNote) end
-    row.cnote:ClearAllPoints()
-    row.cnote:SetPoint("LEFT", row, "LEFT", noteLeft, 0)
-    row.cnote:SetPoint("RIGHT", row, "RIGHT", -8, 0)
-    row.cnote:Show()
-
-    row:SetHeight(ICON)
-end
-
 -- ---------------------------------------------------------------------------
 -- Build / Refresh
 -- ---------------------------------------------------------------------------
@@ -488,7 +371,6 @@ function Window:Build()
         CRL.db.char.window.position = { point = point, relPoint = relPoint, x = x, y = y }
     end)
 
-    -- Restore position / size.
     local pos = CRL.db.char.window.position
     if pos then
         frame:SetPoint(pos.point, UIParent, pos.relPoint, pos.x, pos.y)
@@ -509,7 +391,6 @@ function Window:Build()
     frame.subtitle:SetPoint("TOPLEFT", frame.title, "BOTTOMLEFT", 0, -4)
     frame.subtitle:SetJustifyH("LEFT")
 
-    -- Action buttons (host).
     frame.openBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     frame.openBtn:SetSize(140, 22)
     frame.openBtn:SetPoint("TOPLEFT", frame.subtitle, "BOTTOMLEFT", 0, -8)
@@ -547,49 +428,12 @@ function Window:Build()
     frame.sessionMenu:Hide()
     frame.sessionMenu.buttons = {}
 
-    -- Options button (host). Toggles are housed in the options panel.
     frame.optionsBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     frame.optionsBtn:SetSize(80, 22)
     frame.optionsBtn:SetPoint("LEFT", frame.sessionBtn, "RIGHT", 8, 0)
     frame.optionsBtn:SetText("Options")
     frame.optionsBtn:SetScript("OnClick", function() CRL.ui.Options:Toggle() end)
 
-    -- Shared dropdown for the client response picker.
-    frame.respMenu = CreateFrame("Frame", nil, frame, "BackdropTemplate")
-    frame.respMenu:SetFrameStrata("FULLSCREEN_DIALOG")
-    frame.respMenu:SetBackdrop({
-        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-        tile = true, tileSize = 16, edgeSize = 16,
-        insets = { left = 4, right = 4, top = 4, bottom = 4 },
-    })
-    frame.respMenu:Hide()
-    frame.respMenu.buttons = {}
-    do
-        local opts = {
-            { resp = "BIS" }, { resp = "UPGRADE" }, { resp = "OS" },
-            { resp = "PASS" }, { resp = nil, label = "Clear" },
-        }
-        local W, ROWH, PAD2 = 90, 18, 6
-        for i, opt in ipairs(opts) do
-            local b = CreateFrame("Button", nil, frame.respMenu)
-            b:SetSize(W - PAD2 * 2, ROWH)
-            b:SetPoint("TOPLEFT", frame.respMenu, "TOPLEFT", PAD2, -(PAD2 + (i - 1) * ROWH))
-            b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            b.text:SetPoint("LEFT", 2, 0)
-            local color = opt.resp and CRL.RESP_COLOR[opt.resp] or "ffcccccc"
-            b.text:SetText(CRL.Colorize(color, opt.label or CRL.RESP_LABEL[opt.resp] or opt.resp))
-            local hl = b:CreateTexture(nil, "HIGHLIGHT"); hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.12)
-            b:SetScript("OnClick", function()
-                CRL.Comms:SubmitBid(frame.respMenu.uid, opt.resp)
-                frame.respMenu:Hide()
-            end)
-            frame.respMenu.buttons[i] = b
-        end
-        frame.respMenu:SetSize(W, PAD2 * 2 + #opts * ROWH)
-    end
-
-    -- Scroll area.
     frame.scroll = CreateFrame("ScrollFrame", "CafeRaidLootScroll", frame, "UIPanelScrollFrameTemplate")
     frame.scroll:SetPoint("TOPLEFT", frame.openBtn, "BOTTOMLEFT", 0, -8)
     frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, PAD + 8)
@@ -602,7 +446,6 @@ function Window:Build()
     frame.empty:SetJustifyH("LEFT")
     frame.empty:SetText("No loot yet. Epic+ items you pick up appear here.")
 
-    -- Resize grip.
     frame.grip = CreateFrame("Button", nil, frame)
     frame.grip:SetSize(16, 16)
     frame.grip:SetPoint("BOTTOMRIGHT", -4, 4)
@@ -628,7 +471,6 @@ function Window:Build()
         Window:Refresh()
     end)
 
-    -- Live timer tick (1s throttle).
     frame.elapsed = 0
     frame:SetScript("OnUpdate", function(self, dt)
         self.elapsed = self.elapsed + dt
@@ -780,17 +622,6 @@ function Window:ShowHistory()
     if not frame.sessionMenu:IsShown() then self:ToggleSessionMenu() end
 end
 
--- Open the shared response dropdown anchored under a row's dropdown button.
-function Window:ToggleRespMenu(dropBtn)
-    local m = frame.respMenu
-    if m:IsShown() and m.anchorBtn == dropBtn then m:Hide(); return end
-    m.uid = dropBtn.uid
-    m.anchorBtn = dropBtn
-    m:ClearAllPoints()
-    m:SetPoint("TOPLEFT", dropBtn, "BOTTOMLEFT", 0, -2)
-    m:Show()
-end
-
 -- ---------------------------------------------------------------------------
 -- Visibility
 -- ---------------------------------------------------------------------------
@@ -809,6 +640,10 @@ end
 
 function Window:Hide()
     if frame then frame:Hide() end
+end
+
+function Window:IsShown()
+    return frame and frame:IsShown()
 end
 
 function Window:Toggle()
@@ -897,7 +732,6 @@ function Options:Build()
         y = y - 26
     end
 
-    -- Announce channel cycle button.
     local chanLabel = oframe:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     chanLabel:SetPoint("TOPLEFT", 16, y - 6)
     chanLabel:SetText("Announce channel:")
@@ -906,7 +740,6 @@ function Options:Build()
     oframe.chanBtn:SetPoint("LEFT", chanLabel, "RIGHT", 8, 0)
     oframe.chanBtn:SetScript("OnClick", function() Options:ToggleChanMenu() end)
 
-    -- Channel dropdown.
     oframe.chanMenu = CreateFrame("Frame", nil, oframe, "BackdropTemplate")
     oframe.chanMenu:SetFrameStrata("FULLSCREEN_DIALOG")
     oframe.chanMenu:SetBackdrop({
@@ -1159,7 +992,11 @@ function Bid:Build()
     bframe:SetClampedToScreen(true)
     bframe:SetMovable(true); bframe:SetResizable(true); bframe:EnableMouse(true)
     bframe:RegisterForDrag("LeftButton")
-    if bframe.SetResizeBounds then bframe:SetResizeBounds(MIN_W, MIN_H, MAX_W, MAX_H) end
+    if bframe.SetResizeBounds then
+        bframe:SetResizeBounds(MIN_W, MIN_H, MAX_W, MAX_H)
+    elseif bframe.SetMinResize then
+        bframe:SetMinResize(MIN_W, MIN_H)
+    end
     bframe:SetBackdrop({
         bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
         edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
@@ -1221,7 +1058,6 @@ function Bid:Build()
         Bid:Refresh()
     end)
 
-    -- Response dropdown shared by the rows.
     bframe.respMenu = CreateFrame("Frame", nil, bframe, "BackdropTemplate")
     bframe.respMenu:SetFrameStrata("FULLSCREEN_DIALOG")
     bframe.respMenu:SetBackdrop({
@@ -1316,6 +1152,8 @@ function Bid:Show()
 end
 
 function Bid:Hide() if bframe then bframe:Hide() end end
+
+function Bid:IsShown() return bframe and bframe:IsShown() end
 
 function Bid:Toggle()
     self:Build()

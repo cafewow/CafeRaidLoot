@@ -104,7 +104,16 @@ end
 function Core:SlashHandler(input)
     input = (input or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
     if input == "" or input == "show" or input == "toggle" or input == "bid" then
-        CRL.ui.Bid:Toggle()
+        -- The master gets both windows at once; everyone else just the bid window.
+        if CRL.Session:IsMaster() then
+            if CRL.ui.Window:IsShown() or CRL.ui.Bid:IsShown() then
+                CRL.ui.Window:Hide(); CRL.ui.Bid:Hide()
+            else
+                CRL.ui.Window:Show(); CRL.ui.Bid:Show()
+            end
+        else
+            CRL.ui.Bid:Toggle()
+        end
     elseif input == "master" then
         CRL.ui.Window:Toggle()
     elseif input == "hide" or input == "close" then
