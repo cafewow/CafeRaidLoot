@@ -25,6 +25,7 @@ local defaults = {
         debug = false,
     },
     char = {
+        showTraded = false,      -- host: show traded items too, vs only untraded
         window = {
             position = nil,      -- { point, relPoint, x, y }; nil → center
             size = nil,          -- { w, h }
@@ -52,6 +53,7 @@ function Core:OnInitialize()
     eventFrame:RegisterEvent("BAG_UPDATE")
     eventFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
     eventFrame:RegisterEvent("TRADE_SHOW")
+    eventFrame:RegisterEvent("TRADE_CLOSED")
     eventFrame:SetScript("OnEvent", function(_, event, ...)
         local S = CRL.Session
         if not S then return end
@@ -67,6 +69,8 @@ function Core:OnInitialize()
             S:OnBagUpdate()
         elseif event == "TRADE_SHOW" then
             S:OnTradeShow()
+        elseif event == "TRADE_CLOSED" then
+            S:OnTradeClosed()
         elseif event == "GET_ITEM_INFO_RECEIVED" then
             if CRL.ui.Window and CRL.ui.Window.OnItemInfoReceived then
                 CRL.ui.Window:OnItemInfoReceived(...)

@@ -412,6 +412,7 @@ end
 -- to, drop those items straight into the trade window (max 6 trade slots).
 -- ---------------------------------------------------------------------------
 local TRADE_ITEM_SLOTS = 6  -- the 7th slot is the non-tradeable/enchant slot
+local tradePartner          -- short, lowercased name of the current trade target
 
 local function findItemInBags(item)
     for bag = 0, 4 do
@@ -430,23 +431,24 @@ local function findItemInBags(item)
 end
 
 function Session:OnTradeShow()
+    -- Capture the partner for completion tracking (independent of auto-trade).
+    local partner = UnitName("NPC")
+    if (not partner or partner == "") and TradeFrameRecipientNameText then
+        partner = TradeFrameRecipientNameText:GetText()
+    end
+    tradePartner = (partner and partner ~= "") and CRL.ShortName(partner):lower() or nil
+
+    -- Auto-fill assigned items into the trade window if enabled.
     if not CRL.db.global.prefs.autoTrade then return end
     if not PickupContainerItem or not ClickTradeButton then return end
     local session = self:ActiveSession()
-    if not session then return end
-
-    local partner = UnitName("NPC")
-    if not partner and TradeFrameRecipientNameText then
-        partner = TradeFrameRecipientNameText:GetText()
-    end
-    if not partner or partner == "" then return end
-    partner = CRL.ShortName(partner):lower()
+    if not session or not tradePartner then return end
 
     local tradeSlot = 1
     for _, item in ipairs(session.items) do
         if tradeSlot > TRADE_ITEM_SLOTS then break end
-        if item.status == "ASSIGNED" and item.winner
-           and CRL.ShortName(item.winner):lower() == partner then
+        if not item.traded and item.status == "ASSIGNED" and item.winner
+           and CRL.ShortName(item.winner):lower() == tradePartner then
             local bag, slot = findItemInBags(item)
             if bag then
                 ClearCursor()
@@ -457,4 +459,47 @@ function Session:OnTradeShow()
             end
         end
     end
+end
+
+-- After any trade closes, flag assigned items that have left our bags as traded
+-- (kept in storage, hidden from the window unless "show traded" is on). "Gone
+-- from bags" is the reliable success signal — a cancelled trade leaves
+-- everything in place, so nothing gets flagged.
+function Session:OnTradeClosed()
+    tradePartner = nil
+    C_Timer.After(0.5, function() CRL.Session:SweepTradedItems() end)
+end
+
+function Session:SweepTradedItems()
+    local session = self:ActiveSession()
+    if not session then return end
+    local changed = false
+    for _, item in ipairs(session.items) do
+        if not item.traded and item.status == "ASSIGNED" and not findItemInBags(item) then
+            item.traded = true
+            changed = true
+            if CRL.Comms then CRL.Comms:BroadcastTraded(item.uid) end
+        end
+    end
+    if changed and CRL.ui.Window then CRL.ui.Window:Refresh() end
+end
+
+-- Host: switch which stored session is active/displayed.
+function Session:SwitchTo(id)
+    if CRL.db.global.sessions[id] then
+        CRL.db.global.activeSessionId = id
+        if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    end
+end
+
+-- Sessions sorted newest-first, for the picker.
+function Session:AllSessionsByRecency()
+    local list = {}
+    for id, s in pairs(CRL.db.global.sessions) do
+        list[#list + 1] = { id = id, session = s }
+    end
+    table.sort(list, function(a, b)
+        return (a.session.startedAt or 0) > (b.session.startedAt or 0)
+    end)
+    return list
 end

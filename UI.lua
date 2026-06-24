@@ -249,13 +249,17 @@ local function fillHostRow(row, item, contentWidth)
     row.remove:Show()
     row.remove:SetScript("OnClick", function() CRL.Session:RemoveItem(item.uid) end)
 
-    if item.status == "ASSIGNED" then
+    if item.traded then
+        row.status:SetText("|cff808080Traded to " .. CRL.ShortName(item.winner or "?") .. "|r")
+        row.timer:SetText("")
+    elseif item.status == "ASSIGNED" then
         row.status:SetText("|cff40ff40Assigned: " .. CRL.ShortName(item.winner or "?") .. "|r")
+        row.timer:SetText(fmtTime(CRL.Session:RemainingFor(item)))
     else
         row.status:SetText("")
+        -- Per-item trade-window countdown (each item expires on its own clock).
+        row.timer:SetText(fmtTime(CRL.Session:RemainingFor(item)))
     end
-    -- Per-item trade-window countdown (each item expires on its own clock).
-    row.timer:SetText(fmtTime(CRL.Session:RemainingFor(item)))
 
     -- Collect + sort bidders by response priority, then name. (Carry the note!)
     local bidders = {}
@@ -465,6 +469,25 @@ function Window:Build()
         Window:Refresh()
     end)
 
+    -- Session picker (host): swap which stored session is shown.
+    frame.sessionBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    frame.sessionBtn:SetSize(110, 22)
+    frame.sessionBtn:SetPoint("LEFT", frame.clearBtn, "RIGHT", 8, 0)
+    frame.sessionBtn:SetText("Sessions")
+    frame.sessionBtn:SetScript("OnClick", function() Window:ToggleSessionMenu() end)
+
+    frame.sessionMenu = CreateFrame("Frame", nil, frame, "BackdropTemplate")
+    frame.sessionMenu:SetFrameStrata("DIALOG")
+    frame.sessionMenu:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    frame.sessionMenu:SetPoint("TOPLEFT", frame.sessionBtn, "BOTTOMLEFT", 0, -2)
+    frame.sessionMenu:Hide()
+    frame.sessionMenu.buttons = {}
+
     -- Test-mode toggle (host only). Mirrors `/crl test on|off`.
     frame.testCheck = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
     frame.testCheck:SetSize(22, 22)
@@ -477,9 +500,21 @@ function Window:Build()
         Window:Refresh()
     end)
 
+    -- Show-traded toggle (host only). Off → only untraded items are listed.
+    frame.tradedCheck = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
+    frame.tradedCheck:SetSize(22, 22)
+    frame.tradedCheck:SetPoint("TOPLEFT", frame.testCheck, "BOTTOMLEFT", 0, -2)
+    frame.tradedCheck.label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    frame.tradedCheck.label:SetPoint("LEFT", frame.tradedCheck, "RIGHT", 2, 0)
+    frame.tradedCheck.label:SetText("Show traded items")
+    frame.tradedCheck:SetScript("OnClick", function(self)
+        CRL.db.char.showTraded = self:GetChecked() and true or false
+        Window:Refresh()
+    end)
+
     -- Scroll area.
     frame.scroll = CreateFrame("ScrollFrame", "CafeRaidLootScroll", frame, "UIPanelScrollFrameTemplate")
-    frame.scroll:SetPoint("TOPLEFT", frame.testCheck, "BOTTOMLEFT", 0, -8)
+    frame.scroll:SetPoint("TOPLEFT", frame.tradedCheck, "BOTTOMLEFT", 0, -8)
     frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, PAD + 8)
     frame.content = CreateFrame("Frame", nil, frame.scroll)
     frame.content:SetSize(1, 1)
@@ -536,35 +571,46 @@ function Window:Refresh()
     -- Host-only controls.
     frame.openBtn:SetShown(isHost)
     frame.clearBtn:SetShown(isHost)
+    frame.sessionBtn:SetShown(isHost)
+    if not isHost then frame.sessionMenu:Hide() end
     frame.testCheck:SetShown(isHost)
     frame.testCheck.label:SetShown(isHost)
     frame.testCheck:SetChecked(CRL.db.global.prefs.testMode and true or false)
+    frame.tradedCheck:SetShown(isHost)
+    frame.tradedCheck.label:SetShown(isHost)
+    frame.tradedCheck:SetChecked(CRL.db.char.showTraded and true or false)
 
     wipe(liveRows)
     local items = session and session.items or {}
-    frame.empty:SetShown(#items == 0)
+    -- Host can opt to show traded items; clients always hide them.
+    local showTraded = isHost and CRL.db.char.showTraded
 
     local contentWidth = frame.scroll:GetWidth()
     frame.content:SetWidth(contentWidth)
 
-    local y = 0
-    for i, item in ipairs(items) do
-        local row = acquireRow(i)
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, y)
-        row:SetPoint("TOPRIGHT", frame.content, "TOPRIGHT", 0, y)
-        hideExtras(row)
-        if isHost then
-            fillHostRow(row, item, contentWidth)
-        else
-            fillClientRow(row, item, contentWidth, session)
+    -- Traded items stay in storage but are hidden unless "show traded" is on.
+    local shown, y = 0, 0
+    for _, item in ipairs(items) do
+        if showTraded or not item.traded then
+            shown = shown + 1
+            local row = acquireRow(shown)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, y)
+            row:SetPoint("TOPRIGHT", frame.content, "TOPRIGHT", 0, y)
+            hideExtras(row)
+            if isHost then
+                fillHostRow(row, item, contentWidth)
+            else
+                fillClientRow(row, item, contentWidth, session)
+            end
+            row:Show()
+            liveRows[#liveRows + 1] = { row = row, item = item, isHost = isHost }
+            y = y - (row:GetHeight() + ROW_GAP)
         end
-        row:Show()
-        liveRows[#liveRows + 1] = { row = row, item = item, isHost = isHost }
-        y = y - (row:GetHeight() + ROW_GAP)
     end
-    for i = #items + 1, #rowPool do rowPool[i]:Hide() end
+    for i = shown + 1, #rowPool do rowPool[i]:Hide() end
 
+    frame.empty:SetShown(shown == 0)
     frame.content:SetHeight(math.max(1, -y))
     self:RefreshSubtitle()
 end
@@ -575,21 +621,58 @@ function Window:OnItemInfoReceived()
 end
 
 -- ---------------------------------------------------------------------------
--- History (saved sessions)
+-- Session picker (saved sessions)
 -- ---------------------------------------------------------------------------
+function Window:ToggleSessionMenu()
+    local m = frame.sessionMenu
+    if m:IsShown() then m:Hide(); return end
+
+    local list = CRL.Session:AllSessionsByRecency()
+    if #list == 0 then
+        CRL.Core:Print("No saved sessions yet.")
+        return
+    end
+
+    local W, ROWH, PADX, PADY = 300, 20, 8, 8
+    for i, entry in ipairs(list) do
+        local b = m.buttons[i]
+        if not b then
+            b = CreateFrame("Button", nil, m)
+            b:SetHeight(ROWH)
+            b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.text:SetPoint("LEFT", b, "LEFT", 4, 0)
+            b.text:SetJustifyH("LEFT")
+            b.hl = b:CreateTexture(nil, "HIGHLIGHT")
+            b.hl:SetAllPoints()
+            b.hl:SetColorTexture(1, 1, 1, 0.12)
+            m.buttons[i] = b
+        end
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", m, "TOPLEFT", PADX, -(PADY + (i - 1) * ROWH))
+        b:SetPoint("RIGHT", m, "RIGHT", -PADX, 0)
+
+        local s = entry.session
+        local visible = 0
+        for _, it in ipairs(s.items) do if not it.traded then visible = visible + 1 end end
+        local when = s.startedAt and date("%m/%d %H:%M", s.startedAt) or "?"
+        local label = string.format("%s  %s  (%d)", when, s.zoneName or "?", visible)
+        if entry.id == CRL.db.global.activeSessionId then
+            label = "|cff40ff40> " .. label .. "|r"
+        end
+        b.text:SetText(label)
+        b.sid = entry.id
+        b:SetScript("OnClick", function(self) CRL.Session:SwitchTo(self.sid); m:Hide() end)
+        b:Show()
+    end
+    for i = #list + 1, #m.buttons do m.buttons[i]:Hide() end
+
+    m:SetSize(W, PADY * 2 + #list * ROWH)
+    m:Show()
+end
+
 function Window:ShowHistory()
     self:Show()
-    local lines = {}
-    for id, s in pairs(CRL.db.global.sessions) do
-        lines[#lines + 1] = string.format("  %s — %d item(s)%s",
-            s.zoneName or "?", #s.items, (id == CRL.db.global.activeSessionId) and " (active)" or "")
-    end
-    if #lines == 0 then
-        CRL.Core:Print("No saved sessions.")
-    else
-        CRL.Core:Print("Saved sessions:")
-        for _, l in ipairs(lines) do print(l) end
-    end
+    if not frame.sessionMenu:IsShown() then self:ToggleSessionMenu() end
 end
 
 -- ---------------------------------------------------------------------------

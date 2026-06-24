@@ -17,6 +17,7 @@ local T_ASSIGN   = "ASSIGN"    -- host -> raid: item assigned to winner
 local T_SYNCREQ  = "SYNCREQ"   -- client -> host: send me the current items
 local T_SYNCRESP = "SYNCRESP"  -- host -> client: full item list
 local T_BID      = "BID"       -- client -> host: my response + equipped
+local T_TRADED   = "TRADED"    -- host -> raid: item traded out, hide it
 
 -- Client-side mirror of the host's session. Same shape the UI renders for a
 -- hosted session, plus `myResp` per uid for the local player's own pick.
@@ -83,6 +84,12 @@ function Comms:BroadcastAssign(uid, winner)
     local channel = currentChannel()
     if not channel then return end
     send(T_ASSIGN, { uid = uid, winner = winner }, channel)
+end
+
+function Comms:BroadcastTraded(uid)
+    local channel = currentChannel()
+    if not channel then return end
+    send(T_TRADED, { uid = uid }, channel)
 end
 
 -- ---------------------------------------------------------------------------
@@ -229,6 +236,14 @@ handlers[T_ASSIGN] = function(p, sender)
         item.status = p.winner and "ASSIGNED" or "BIDDING"
         item.winner = p.winner
     end
+    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+end
+
+handlers[T_TRADED] = function(p, sender)
+    local cs = Comms.clientSession
+    if not cs then return end
+    local item = clientItemByUid(cs, p.uid)
+    if item then item.traded = true end
     if CRL.ui.Window then CRL.ui.Window:Refresh() end
 end
 
