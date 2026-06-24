@@ -13,6 +13,7 @@ local ROW_GAP = 6
 local frame                 -- main frame, built lazily
 local rowPool = {}          -- reusable item-row frames
 local liveRows = {}         -- { {row=, item=, isHost=} } for timer ticking
+local expandedItems = {}    -- [uid] = true → show that item's bidder table
 
 -- ---------------------------------------------------------------------------
 -- Helpers
@@ -274,12 +275,27 @@ local function fillHostRow(row, item, contentWidth)
         return a.name < b.name
     end)
 
+    -- Collapsible: click the item (icon/title) to expand its bidder table.
+    local expanded = expandedItems[item.uid]
+    local ilvl = item.ilvl and (" |cff808080(" .. item.ilvl .. ")|r") or ""
+    local arrow = (#bidders > 0) and (expanded and "|cffffd100-|r " or "|cffffd100+|r ") or "   "
+    local count = (#bidders > 0)
+        and ("  |cffaaaaaa" .. #bidders .. " bid" .. (#bidders > 1 and "s" or "") .. "|r") or ""
+    row.title:SetText(arrow .. (item.link or item.name or "Item") .. ilvl .. count)
+    local function toggle()
+        if expandedItems[item.uid] then expandedItems[item.uid] = nil
+        else expandedItems[item.uid] = true end
+        Window:Refresh()
+    end
+    row.titleBtn:SetScript("OnClick", toggle)
+    row.iconBtn:SetScript("OnClick", toggle)
+
     local c = bidColumns(contentWidth)
     local y = ICON + 4
     local dash = "|cff606060—|r"
 
-    -- Column header (only when there are bidders).
-    if #bidders > 0 then
+    -- Column header (only when expanded with bidders).
+    if expanded and #bidders > 0 then
         local hdr, labels = row.bidHeader, { "Name", "Pick", "Note", "Wearing" }
         local xs = { c.xName, c.xSel, c.xNote, c.xWear }
         local ws = { c.nameW, c.selW, c.noteW, c.wearW }
@@ -293,9 +309,9 @@ local function fillHostRow(row, item, contentWidth)
         y = y + 14
     end
 
-    -- One table row per bidder. Clicking the row assigns the item.
+    -- One table row per bidder, only while expanded. Clicking a row assigns.
     local lineCount = 0
-    for _, bid in ipairs(bidders) do
+    for _, bid in ipairs(expanded and bidders or {}) do
         local b = getBidLine(row, lineCount + 1)
         b:ClearAllPoints()
         b:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -y)
@@ -531,10 +547,23 @@ function Window:Build()
     frame.grip:SetPoint("BOTTOMRIGHT", -4, 4)
     frame.grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
     frame.grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
-    frame.grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
-    frame.grip:SetScript("OnMouseUp", function()
+    -- Use drag (not mouse-down) so it only resizes once you actually drag,
+    -- instead of snapping the moment you press the grip.
+    frame.grip:RegisterForDrag("LeftButton")
+    frame.grip:SetScript("OnDragStart", function()
+        -- Re-anchor to a single TOPLEFT point first so sizing tracks the cursor
+        -- 1:1. With the default CENTER anchor, StartSizing grows the frame
+        -- symmetrically (both edges move) and the size appears to jump.
+        local left, top = frame:GetLeft(), frame:GetTop()
+        frame:ClearAllPoints()
+        frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+        frame:StartSizing("BOTTOMRIGHT")
+    end)
+    frame.grip:SetScript("OnDragStop", function()
         frame:StopMovingOrSizing()
         CRL.db.char.window.size = { w = frame:GetWidth(), h = frame:GetHeight() }
+        local point, _, relPoint, x, y = frame:GetPoint()
+        CRL.db.char.window.position = { point = point, relPoint = relPoint, x = x, y = y }
         Window:Refresh()
     end)
 
