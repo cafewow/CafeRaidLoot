@@ -82,21 +82,28 @@ function Session:OnGUIDSeen(guid)
     CRL.Core:Debug(string.format("GUID map=%s zone=%s prevZone=%s fp=%s",
         tostring(mapID), tostring(zoneUID), tostring(prevZone), tostring(s.fingerprint)))
 
+    local changed = false
+
     if prevZone and prevZone ~= zoneUID then
         -- Same map, new instance => reset => start a fresh run. The old hosted
         -- session (if any) stays archived in db.global.sessions as history.
         wipe(s.seenInstances)
         CRL.db.global.activeSessionId = nil
+        changed = true
         if CRL.db.global.debug then
             print("|cff8888ffCRL:|r instance reset detected — new session will start on next loot.")
         end
     end
 
     s.seenInstances[mapID] = zoneUID
-    s.fingerprint = (serverID or "?") .. "-" .. zoneUID
-    s.zoneName = GetRealZoneText() or s.zoneName
+    local fingerprint = (serverID or "?") .. "-" .. zoneUID
+    if s.fingerprint ~= fingerprint then s.fingerprint = fingerprint; changed = true end
+    local zone = GetRealZoneText()
+    if zone and zone ~= s.zoneName then s.zoneName = zone; changed = true end
 
-    if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    -- Only refresh on a real change — not on every mob we target/kill, which
+    -- otherwise rebuilds the rows and makes the timers flicker.
+    if changed and CRL.ui.Window then CRL.ui.Window:Refresh() end
 end
 
 function Session:OnCombatLog()
@@ -147,9 +154,15 @@ function Session:IsViewingCapture()
 end
 
 -- Pin the view to a stored session, or follow live (nil / the capture id).
+-- Pushes the newly-viewed session to clients so they mirror what we're showing
+-- (this also re-broadcasts any items captured while parked on another session).
 function Session:SetView(id)
     if id == CRL.db.global.activeSessionId then id = nil end
     CRL.db.char.viewSessionId = id
+    -- Reconcile the newly-viewed session against our bags before presenting it,
+    -- so already-gone items are flagged traded and not pushed to clients.
+    self:SweepTradedItems()
+    if CRL.Comms then CRL.Comms:BroadcastSession() end
     if CRL.ui.Window then CRL.ui.Window:Refresh() end
 end
 
@@ -372,6 +385,12 @@ function Session:OnBagUpdate()
     if #pendingLoot > 0 then scheduleScan() end
 end
 
+-- An item we were waiting on may now be cached; retry resolving pending loot.
+-- (We render rows from stored fields, so no UI refresh is needed here.)
+function Session:OnItemInfoReceived()
+    if #pendingLoot > 0 then scheduleScan() end
+end
+
 -- ---------------------------------------------------------------------------
 -- Mutations (host side) + bid recording.
 -- ---------------------------------------------------------------------------
@@ -510,15 +529,22 @@ end
 function Session:SweepTradedItems()
     local session = self:ViewSession()
     if not session then return end
-    local changed = false
+    -- Only valid against the bags of the player who looted the session — these
+    -- sessions are account-wide, so don't sweep someone else's items vs our bags.
+    if session.host and session.host ~= CRL.PlayerName() then return end
+    local swept = {}
     for _, item in ipairs(session.items) do
-        if not item.traded and item.status == "ASSIGNED" and not findItemInBags(item) then
+        -- Any item no longer in our bags is gone (traded/handled), assigned or
+        -- not — flag it. The record is kept; it's just hidden from the window.
+        if not item.traded and not findItemInBags(item) then
             item.traded = true
-            changed = true
-            if CRL.Comms then CRL.Comms:BroadcastTraded(item.uid) end
+            swept[#swept + 1] = item.uid
         end
     end
-    if changed and CRL.ui.Window then CRL.ui.Window:Refresh() end
+    if #swept > 0 then
+        if CRL.Comms then CRL.Comms:BroadcastTraded(swept) end  -- one batched message
+        if CRL.ui.Window then CRL.ui.Window:Refresh() end
+    end
 end
 
 -- Sessions sorted newest-first, for the picker.

@@ -27,12 +27,13 @@ local function fmtTime(sec)
     return string.format("%d:%02d", m, s)
 end
 
--- Which view to render: the session we're hosting/viewing, else a host's
--- session we received as a client.
+-- Which view to render. A clientSession only exists when another player has
+-- opened loot for us, so it takes precedence — otherwise a stale capture session
+-- in our own saved data would wrongly show the host view instead of their loot.
 function Window:CurrentView()
+    if CRL.Comms.clientSession then return "client", CRL.Comms.clientSession end
     local view = CRL.Session:ViewSession()
     if view then return "host", view end
-    if CRL.Comms.clientSession then return "client", CRL.Comms.clientSession end
     return "host", nil
 end
 
@@ -250,16 +251,14 @@ local function fillHostRow(row, item, contentWidth)
     row.remove:Show()
     row.remove:SetScript("OnClick", function() CRL.Session:RemoveItem(item.uid) end)
 
+    -- Timer text is painted by UpdateTimers (run at the end of DoRefresh and
+    -- once a second) so it's a single source of truth and appears with the row.
     if item.traded then
         row.status:SetText("|cff808080Traded to " .. CRL.ShortName(item.winner or "?") .. "|r")
-        row.timer:SetText("")
     elseif item.status == "ASSIGNED" then
         row.status:SetText("|cff40ff40Assigned: " .. CRL.ShortName(item.winner or "?") .. "|r")
-        row.timer:SetText(fmtTime(CRL.Session:RemainingFor(item)))
     else
         row.status:SetText("")
-        -- Per-item trade-window countdown (each item expires on its own clock).
-        row.timer:SetText(fmtTime(CRL.Session:RemainingFor(item)))
     end
 
     -- Collect + sort bidders by response priority, then name. (Carry the note!)
@@ -347,7 +346,7 @@ end
 local function fillClientRow(row, item, contentWidth, cs)
     fillCommon(row, item, contentWidth)
     row.remove:Hide()
-    row.timer:SetText(fmtTime(CRL.Session:RemainingFor(item)))
+    -- Timer painted by UpdateTimers (see fillHostRow note).
 
     if item.status == "ASSIGNED" then
         row.status:SetText("|cff40ff40Won by " .. CRL.ShortName(item.winner or "?") .. "|r")
@@ -549,7 +548,9 @@ function Window:Build()
     end)
 end
 
--- Tick each item's own trade-window countdown.
+-- Paint each visible row's trade-window countdown. The single source of truth
+-- for timer text — called at the end of DoRefresh and once per second. Traded
+-- items (shown via "Show traded") keep their countdown too.
 function Window:UpdateTimers()
     if not frame or not frame:IsShown() then return end
     for _, e in ipairs(liveRows) do
@@ -568,7 +569,20 @@ function Window:RefreshSubtitle()
     frame.subtitle:SetText((zone ~= "" and zone or "Not in a raid") .. who .. pinned)
 end
 
+-- Coalesce bursts of Refresh() calls (sweep + sync + throttled comms arriving
+-- back-to-back) into a single rebuild on the next frame, so rows don't flicker.
+local refreshScheduled = false
 function Window:Refresh()
+    if not frame then return end
+    if refreshScheduled then return end
+    refreshScheduled = true
+    C_Timer.After(0, function()
+        refreshScheduled = false
+        if frame then Window:DoRefresh() end
+    end)
+end
+
+function Window:DoRefresh()
     if not frame then return end
     local view, session = self:CurrentView()
     local isHost = (view == "host")
@@ -617,12 +631,10 @@ function Window:Refresh()
 
     frame.empty:SetShown(shown == 0)
     frame.content:SetHeight(math.max(1, -y))
+    -- Paint timers now (same frame as the rebuild) and resync the 1s ticker.
+    self:UpdateTimers()
+    frame.elapsed = 0
     self:RefreshSubtitle()
-end
-
--- Late item-info arrival: re-render so icons/links/ilvl fill in.
-function Window:OnItemInfoReceived()
-    if frame and frame:IsShown() then self:Refresh() end
 end
 
 -- ---------------------------------------------------------------------------
@@ -687,6 +699,11 @@ end
 function Window:Show()
     self:Build()
     frame:Show()
+    -- Reconcile the viewed session against our bags on open, so anything traded
+    -- away (e.g. missed after a reload) is flagged and hidden. Host only.
+    if select(1, self:CurrentView()) == "host" then
+        CRL.Session:SweepTradedItems()
+    end
     self:Refresh()
 end
 

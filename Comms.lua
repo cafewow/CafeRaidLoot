@@ -53,12 +53,34 @@ end
 -- ---------------------------------------------------------------------------
 -- Host -> raid broadcasts
 -- ---------------------------------------------------------------------------
+-- Full snapshot of the viewed session for clients (traded items omitted).
+local function viewSessionPayload()
+    local session = CRL.Session:ViewSession()
+    if not session then return nil end
+    local items = {}
+    for _, item in ipairs(session.items) do
+        if not item.traded then items[#items + 1] = slimItem(item) end
+    end
+    return { items = items, zoneName = session.zoneName, note = session.note }
+end
+
+-- Push the viewed session's full state to the whole group. Called when the host
+-- opens the window for everyone and whenever they switch which session they view
+-- — so clients always mirror exactly what the master is looking at.
+function Comms:BroadcastSession()
+    local channel = currentChannel()
+    if not channel then return end
+    local payload = viewSessionPayload()
+    if payload then send(T_SYNCRESP, payload, channel) end
+end
+
 function Comms:BroadcastOpen()
     local channel = currentChannel()
     if not channel then return false, "not in a group" end
     -- Present whatever the host is currently viewing (live session by default).
     local session = CRL.Session:ViewSession() or CRL.Session:EnsureActiveSession()
     send(T_OPEN, { zoneName = session.zoneName, note = session.note }, channel)
+    self:BroadcastSession()
     if CRL.ui.Window then CRL.ui.Window:Show() end
     return true
 end
@@ -87,10 +109,11 @@ function Comms:BroadcastAssign(uid, winner)
     send(T_ASSIGN, { uid = uid, winner = winner }, channel)
 end
 
-function Comms:BroadcastTraded(uid)
+-- uids: a list of item uids that were flagged traded (sent as one message).
+function Comms:BroadcastTraded(uids)
     local channel = currentChannel()
-    if not channel then return end
-    send(T_TRADED, { uid = uid }, channel)
+    if not channel or not uids or #uids == 0 then return end
+    send(T_TRADED, { uids = uids }, channel)
 end
 
 -- ---------------------------------------------------------------------------
@@ -243,8 +266,10 @@ end
 handlers[T_TRADED] = function(p, sender)
     local cs = Comms.clientSession
     if not cs then return end
-    local item = clientItemByUid(cs, p.uid)
-    if item then item.traded = true end
+    for _, uid in ipairs(p.uids or {}) do
+        local item = clientItemByUid(cs, uid)
+        if item then item.traded = true end
+    end
     if CRL.ui.Window then CRL.ui.Window:Refresh() end
 end
 
@@ -255,12 +280,8 @@ end
 
 -- Host receives a sync request; reply with the full current item list.
 handlers[T_SYNCREQ] = function(p, sender)
-    local session = CRL.Session:ViewSession()
-    if not session then return end
-    local items = {}
-    for _, item in ipairs(session.items) do items[#items + 1] = slimItem(item) end
-    send(T_SYNCRESP, { items = items, zoneName = session.zoneName, note = session.note },
-        "WHISPER", sender)
+    local payload = viewSessionPayload()
+    if payload then send(T_SYNCRESP, payload, "WHISPER", sender) end
 end
 
 handlers[T_SYNCRESP] = function(p, sender)

@@ -73,9 +73,7 @@ function Core:OnInitialize()
         elseif event == "TRADE_CLOSED" then
             S:OnTradeClosed()
         elseif event == "GET_ITEM_INFO_RECEIVED" then
-            if CRL.ui.Window and CRL.ui.Window.OnItemInfoReceived then
-                CRL.ui.Window:OnItemInfoReceived(...)
-            end
+            S:OnItemInfoReceived()
         end
     end)
 end
