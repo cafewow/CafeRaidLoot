@@ -56,7 +56,8 @@ end
 function Comms:BroadcastOpen()
     local channel = currentChannel()
     if not channel then return false, "not in a group" end
-    local session = CRL.Session:EnsureActiveSession()
+    -- Present whatever the host is currently viewing (live session by default).
+    local session = CRL.Session:ViewSession() or CRL.Session:EnsureActiveSession()
     send(T_OPEN, { zoneName = session.zoneName, note = session.note }, channel)
     if CRL.ui.Window then CRL.ui.Window:Show() end
     return true
@@ -254,7 +255,7 @@ end
 
 -- Host receives a sync request; reply with the full current item list.
 handlers[T_SYNCREQ] = function(p, sender)
-    local session = CRL.Session:ActiveSession()
+    local session = CRL.Session:ViewSession()
     if not session then return end
     local items = {}
     for _, item in ipairs(session.items) do items[#items + 1] = slimItem(item) end

@@ -117,10 +117,40 @@ end
 -- Hosted session lifecycle. The record materializes on the first added item,
 -- so merely walking around a raid never makes a client a "host".
 -- ---------------------------------------------------------------------------
+-- Two distinct pointers:
+--   activeSessionId (global) = the CAPTURE session — where auto-add lands. Driven
+--                              by the instance/boundary logic; never changed by
+--                              just looking at another session.
+--   viewSessionId (char)     = the VIEW session — what the host window shows and
+--                              what host actions target. nil = follow capture.
+-- They're the same in the normal case (viewing the live raid); they diverge only
+-- when the host pins a past session to finish trading it out.
 function Session:ActiveSession()
     local id = CRL.db.global.activeSessionId
     if id then return CRL.db.global.sessions[id] end
     return nil
+end
+
+-- The session the host is currently looking at / acting on.
+function Session:ViewSession()
+    local vid = CRL.db.char.viewSessionId
+    if vid and CRL.db.global.sessions[vid] then
+        return CRL.db.global.sessions[vid], vid
+    end
+    return self:ActiveSession(), CRL.db.global.activeSessionId
+end
+
+-- True when the view is the live capture session (or following it).
+function Session:IsViewingCapture()
+    local vid = CRL.db.char.viewSessionId
+    return (not vid) or (vid == CRL.db.global.activeSessionId)
+end
+
+-- Pin the view to a stored session, or follow live (nil / the capture id).
+function Session:SetView(id)
+    if id == CRL.db.global.activeSessionId then id = nil end
+    CRL.db.char.viewSessionId = id
+    if CRL.ui.Window then CRL.ui.Window:Refresh() end
 end
 
 function Session:EnsureActiveSession()
@@ -143,10 +173,14 @@ function Session:EnsureActiveSession()
     return session
 end
 
+-- Clears the VIEW session. If that's the live capture session, also drop the
+-- capture pointer so the next loot starts a fresh one.
 function Session:ClearActive()
-    local session = self:ActiveSession()
+    local session, sid = self:ViewSession()
     if session then session.items = {} end
-    CRL.db.global.activeSessionId = nil
+    if sid and sid == CRL.db.global.activeSessionId then
+        CRL.db.global.activeSessionId = nil
+    end
     if CRL.Comms then CRL.Comms:BroadcastClear() end
 end
 
@@ -254,7 +288,9 @@ local function addResolvedItem(session, bag, slot, link)
     session.nextUid = session.nextUid + 1
     session.items[#session.items + 1] = item
 
-    if CRL.Comms then CRL.Comms:BroadcastAddItem(item) end
+    -- Only push to clients when the host is presenting the live session; if
+    -- they've pinned a past session, capture is silent until they follow again.
+    if CRL.Comms and CRL.Session:IsViewingCapture() then CRL.Comms:BroadcastAddItem(item) end
     if CRL.ui.Window then CRL.ui.Window:Refresh() end
     return true
 end
@@ -340,7 +376,7 @@ end
 -- Mutations (host side) + bid recording.
 -- ---------------------------------------------------------------------------
 function Session:RemoveItem(uid)
-    local session = self:ActiveSession()
+    local session = self:ViewSession()
     if not session then return end
     for i, item in ipairs(session.items) do
         if item.uid == uid then
@@ -353,7 +389,7 @@ function Session:RemoveItem(uid)
 end
 
 function Session:AssignItem(uid, winner)
-    local session = self:ActiveSession()
+    local session = self:ViewSession()
     local item = self:ItemByUid(session, uid)
     if not item then return end
     if item.status == "ASSIGNED" and item.winner == winner then
@@ -372,7 +408,7 @@ end
 -- response, the bidder's currently-equipped item(s), and an optional note the
 -- client wrote for the master looter. Any field may update independently.
 function Session:RecordBid(player, uid, resp, equipped, note)
-    local session = self:ActiveSession()
+    local session = self:ViewSession()
     local item = self:ItemByUid(session, uid)
     if not item then return end
     if not resp and (not note or note == "") then
@@ -395,7 +431,7 @@ end
 -- Smallest remaining trade time across still-biddable items (the one about to
 -- expire), or nil if nothing is pending.
 function Session:LowestTradeRemaining()
-    local session = self:ActiveSession()
+    local session = self:ViewSession()
     if not session then return nil end
     local lowest
     for _, item in ipairs(session.items) do
@@ -438,10 +474,11 @@ function Session:OnTradeShow()
     end
     tradePartner = (partner and partner ~= "") and CRL.ShortName(partner):lower() or nil
 
-    -- Auto-fill assigned items into the trade window if enabled.
+    -- Auto-fill assigned items into the trade window if enabled. Uses the viewed
+    -- session, so you can park on a past session and trade out its leftovers.
     if not CRL.db.global.prefs.autoTrade then return end
     if not PickupContainerItem or not ClickTradeButton then return end
-    local session = self:ActiveSession()
+    local session = self:ViewSession()
     if not session or not tradePartner then return end
 
     local tradeSlot = 1
@@ -471,7 +508,7 @@ function Session:OnTradeClosed()
 end
 
 function Session:SweepTradedItems()
-    local session = self:ActiveSession()
+    local session = self:ViewSession()
     if not session then return end
     local changed = false
     for _, item in ipairs(session.items) do
@@ -482,14 +519,6 @@ function Session:SweepTradedItems()
         end
     end
     if changed and CRL.ui.Window then CRL.ui.Window:Refresh() end
-end
-
--- Host: switch which stored session is active/displayed.
-function Session:SwitchTo(id)
-    if CRL.db.global.sessions[id] then
-        CRL.db.global.activeSessionId = id
-        if CRL.ui.Window then CRL.ui.Window:Refresh() end
-    end
 end
 
 -- Sessions sorted newest-first, for the picker.

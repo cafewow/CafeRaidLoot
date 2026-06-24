@@ -26,6 +26,7 @@ local defaults = {
     },
     char = {
         showTraded = false,      -- host: show traded items too, vs only untraded
+        viewSessionId = nil,     -- host: pinned view session; nil = follow live
         window = {
             position = nil,      -- { point, relPoint, x, y }; nil → center
             size = nil,          -- { w, h }

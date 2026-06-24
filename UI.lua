@@ -27,10 +27,11 @@ local function fmtTime(sec)
     return string.format("%d:%02d", m, s)
 end
 
--- Which view to render: a session we host, else a host's session we received.
+-- Which view to render: the session we're hosting/viewing, else a host's
+-- session we received as a client.
 function Window:CurrentView()
-    local hosted = CRL.Session:ActiveSession()
-    if hosted then return "host", hosted end
+    local view = CRL.Session:ViewSession()
+    if view then return "host", view end
     if CRL.Comms.clientSession then return "client", CRL.Comms.clientSession end
     return "host", nil
 end
@@ -560,7 +561,11 @@ function Window:RefreshSubtitle()
     local view, session = self:CurrentView()
     local zone = session and (session.zoneName) or GetRealZoneText() or ""
     local who = (view == "client" and session) and ("  |cff808080host: " .. CRL.ShortName(session.host) .. "|r") or ""
-    frame.subtitle:SetText((zone ~= "" and zone or "Not in a raid") .. who)
+    local pinned = ""
+    if view == "host" and not CRL.Session:IsViewingCapture() then
+        pinned = "  |cffff8000(viewing past session — capture is live)|r"
+    end
+    frame.subtitle:SetText((zone ~= "" and zone or "Not in a raid") .. who .. pinned)
 end
 
 function Window:Refresh()
@@ -655,13 +660,14 @@ function Window:ToggleSessionMenu()
         local visible = 0
         for _, it in ipairs(s.items) do if not it.traded then visible = visible + 1 end end
         local when = s.startedAt and date("%m/%d %H:%M", s.startedAt) or "?"
-        local label = string.format("%s  %s  (%d)", when, s.zoneName or "?", visible)
-        if entry.id == CRL.db.global.activeSessionId then
-            label = "|cff40ff40> " .. label .. "|r"
-        end
-        b.text:SetText(label)
+        local activeId = CRL.db.global.activeSessionId
+        local viewedId = CRL.db.char.viewSessionId or activeId
+        local marker = (entry.id == viewedId) and "|cff40ff40> |r" or "   "
+        local live = (entry.id == activeId) and "  |cff40ff40[live]|r" or ""
+        b.text:SetText(string.format("%s%s  %s  (%d)%s",
+            marker, when, s.zoneName or "?", visible, live))
         b.sid = entry.id
-        b:SetScript("OnClick", function(self) CRL.Session:SwitchTo(self.sid); m:Hide() end)
+        b:SetScript("OnClick", function(self) CRL.Session:SetView(self.sid); m:Hide() end)
         b:Show()
     end
     for i = #list + 1, #m.buttons do m.buttons[i]:Hide() end
