@@ -1,0 +1,12 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.blizzard.com/wow/ui/ ..\FrameXML\UI.xsd">
+    <!-- Trimmed Ace3 stack — only what a lightweight comm/db addon needs.
+         No AceGUI/AceEvent/AceHook/AceTimer/AceLocale (UI is native frames,
+         events live on our own frame). -->
+    <Script file="Ace3\LibStub\LibStub.lua"/>
+    <Include file="Ace3\CallbackHandler-1.0\CallbackHandler-1.0.xml"/>
+    <Include file="Ace3\AceAddon-3.0\AceAddon-3.0.xml"/>
+    <Include file="Ace3\AceConsole-3.0\AceConsole-3.0.xml"/>
+    <Include file="Ace3\AceDB-3.0\AceDB-3.0.xml"/>
+    <Include file="Ace3\AceComm-3.0\AceComm-3.0.xml"/>
+    <Include file="Ace3\AceSerializer-3.0\AceSerializer-3.0.xml"/>
+</Ui>

@@ -1,0 +1,15 @@
+## Interface: 20504
+## Title: CafeRaidLoot
+## Notes: Lightweight master-looter loot distribution with auto sessions and BIS>Upgrade>OS>Pass bidding.
+## Author: Gustaf
+## Version: 0.1.0-dev
+## SavedVariables: CafeRaidLootDB
+## OptionalDeps: Ace3
+## X-Category: Raid
+
+libs\load_libs.xml
+init.lua
+Core.lua
+Session.lua
+Comms.lua
+UI.lua
